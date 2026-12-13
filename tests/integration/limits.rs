@@ -50,48 +50,69 @@ async fn limits_are_enforced_or_rejected_per_platform() {
 #[ignore = "creates an OS cgroup with a process-count limit"]
 async fn linux_limits_in_a_populated_non_root_cgroup_are_refused_untouched() {
     use crate::common::sleeper;
+    use std::path::Path;
 
     // This process lives in its own cgroup, so that cgroup is populated. Unless
     // it is the real cgroup-v2 root (the only cgroup without a `cgroup.type`),
     // a limit must be refused as `Unenforceable` without modifying it — even a
     // `pids` limit, which the kernel would accept there while leaving every
-    // child cgroup unjoinable.
-    let Some(rel) = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
-        })
-    else {
-        eprintln!("skipping: no cgroup v2 membership");
-        return;
+    // child cgroup unjoinable. At the real root the limit must install and admit
+    // a child. The cgroup is resolved on the same mount the backend uses (pure
+    // v2 first, then the systemd hybrid location); any other layout fails the
+    // test by name rather than passing unchecked.
+    let root = ["/sys/fs/cgroup", "/sys/fs/cgroup/unified"]
+        .into_iter()
+        .map(Path::new)
+        .find(|root| root.join("cgroup.controllers").exists())
+        .expect("unsupported fixture layout: no cgroup v2 hierarchy is mounted");
+    let membership = std::fs::read_to_string("/proc/self/cgroup").expect("read /proc/self/cgroup");
+    let rel = membership
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("unsupported fixture layout: this process has no cgroup v2 membership");
+    let own = root.join(rel.trim().trim_start_matches('/'));
+    let read = |name: &str| {
+        std::fs::read_to_string(own.join(name))
+            .unwrap_or_else(|e| panic!("read {}: {e}", own.join(name).display()))
     };
-    let own = std::path::Path::new("/sys/fs/cgroup").join(rel.trim().trim_start_matches('/'));
-    let read = |name: &str| std::fs::read_to_string(own.join(name)).ok();
-    let (type_before, subtree_before) = (read("cgroup.type"), read("cgroup.subtree_control"));
+    let type_before = match std::fs::read_to_string(own.join("cgroup.type")) {
+        Ok(cgroup_type) => Some(cgroup_type),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => panic!("read {}/cgroup.type: {e}", own.display()),
+    };
+    let subtree_before = read("cgroup.subtree_control");
 
     let res = ProcessGroup::with_options(ProcessGroupOptions::default().max_processes(4));
-    if type_before.is_some() {
-        match res {
-            Err(Error::ResourceLimit { kind, reason, .. }) => {
-                assert_eq!(kind, LimitKind::Processes);
-                assert_eq!(reason, LimitReason::Unenforceable);
+    match type_before {
+        Some(type_before) => {
+            match res {
+                Err(Error::ResourceLimit { kind, reason, .. }) => {
+                    assert_eq!(kind, LimitKind::Processes);
+                    assert_eq!(reason, LimitReason::Unenforceable);
+                }
+                other => panic!("a populated non-root cgroup must refuse the limit: {other:?}"),
             }
-            other => panic!("a populated non-root cgroup must refuse the limit: {other:?}"),
+            assert_eq!(read("cgroup.type"), type_before, "cgroup.type was modified");
+            assert_eq!(
+                read("cgroup.subtree_control"),
+                subtree_before,
+                "cgroup.subtree_control was modified"
+            );
         }
-        assert_eq!(read("cgroup.type"), type_before, "cgroup.type was modified");
-        assert_eq!(
-            read("cgroup.subtree_control"),
-            subtree_before,
-            "cgroup.subtree_control was modified"
-        );
-    } else if let Ok(group) = res {
-        // At the real root the limit installs and a child can join it.
-        assert!(matches!(group.mechanism(), Mechanism::CgroupV2));
-        group
-            .start(&sleeper())
-            .await
-            .expect("a child joins the limited cgroup");
+        None => {
+            assert!(
+                read("cgroup.controllers")
+                    .split_whitespace()
+                    .any(|c| c == "pids"),
+                "unsupported fixture layout: the real root offers no pids controller"
+            );
+            let group = res.expect("at the real cgroup-v2 root the limit installs");
+            assert!(matches!(group.mechanism(), Mechanism::CgroupV2));
+            group
+                .start(&sleeper())
+                .await
+                .expect("a child joins the limited cgroup");
+        }
     }
 }
 
