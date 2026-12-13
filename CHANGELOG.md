@@ -24,6 +24,10 @@ to a dated version section.
   the kernel turned the caller's cgroup "domain threaded" and the limit cgroup
   "domain invalid", so every spawn into the group failed and the caller's cgroup
   stayed modified.
+- Also refuse limits as `Unenforceable`, not `Unsupported`, inside a threaded
+  cgroup subtree (where `cgroup.procs` fails `EOPNOTSUPP`), and when the
+  cgroup's `cgroup.type` or member list cannot be read, instead of treating an
+  unreadable `cgroup.type` like the real root.
 
 ## [2.2.5] - 2026-07-13
 

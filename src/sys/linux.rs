@@ -455,36 +455,65 @@ fn cgroup2_root() -> Option<PathBuf> {
     None
 }
 
-/// Refuse to enable controllers in `parent` when it holds member processes and
-/// is not the real cgroup-v2 hierarchy root, without touching it.
+/// Refuse to enable controllers in `parent` unless it is the real cgroup-v2
+/// hierarchy root or an empty domain cgroup, without touching it.
 ///
 /// cgroup v2's "no internal processes" rule makes a domain controller
-/// (`memory`, `cpu`) write fail `EBUSY` there, but a threaded controller
-/// (`pids`) is accepted: the kernel then turns `parent` into a "domain
-/// threaded" cgroup and every child cgroup into "domain invalid", which no
-/// process can join. The limit would look installed while every spawn into it
-/// fails, and the caller's own cgroup would be left modified. So the check runs
-/// before any `cgroup.subtree_control` write. Only non-root cgroups have a
-/// `cgroup.type` file, so its presence identifies a non-root parent; a cgroup
-/// namespace root has one too, as it should (it is not the real root).
+/// (`memory`) write fail `EBUSY` in a populated non-root cgroup, but a threaded
+/// controller (`pids`, `cpu`) is accepted there: the kernel then turns `parent`
+/// into a "domain threaded" cgroup and every child cgroup into "domain
+/// invalid", which no process can join. Inside an existing threaded subtree no
+/// child can hold a process either, and `cgroup.procs` itself fails
+/// `EOPNOTSUPP`. In each case the limit would look installed while every spawn
+/// into it fails, and the caller's own cgroup would be left modified, so the
+/// check runs before anything is created or written. Only non-root cgroups have
+/// a `cgroup.type` file, so its absence from an existing cgroup identifies the
+/// real root; a cgroup namespace root has one, as it should (it is not the real
+/// root). Every refusal, a control file that cannot be read included, is an
+/// error of kind `ResourceBusy`: cgroup v2 is present, but this layout cannot
+/// carry the limit.
 #[cfg(feature = "limits")]
 fn refuse_controllers_in_populated_non_root(parent: &Path) -> io::Result<()> {
-    if !parent.join("cgroup.type").exists() {
-        return Ok(());
+    let refuse = |why: String| {
+        io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "{}: {why}; processkit's resource limits apply only when this process runs at \
+                 the real cgroup-v2 root",
+                parent.display()
+            ),
+        )
+    };
+    let cgroup_type = match std::fs::read_to_string(parent.join("cgroup.type")) {
+        Ok(cgroup_type) => cgroup_type,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // No `cgroup.type`: the real root, provided `parent` is a cgroup at all.
+            return std::fs::metadata(parent.join("cgroup.controllers"))
+                .map(drop)
+                .map_err(|e| refuse(format!("not a readable cgroup: {e}")));
+        }
+        Err(e) => {
+            return Err(refuse(format!(
+                "cannot tell whether it is the real cgroup-v2 root: {e}"
+            )));
+        }
+    };
+    let cgroup_type = cgroup_type.trim();
+    if cgroup_type != "domain" {
+        return Err(refuse(format!(
+            "it is a `{cgroup_type}` cgroup, so no child cgroup created under it can hold a process"
+        )));
     }
-    let procs = std::fs::read_to_string(parent.join("cgroup.procs"))?;
+    let procs = std::fs::read_to_string(parent.join("cgroup.procs"))
+        .map_err(|e| refuse(format!("cannot read its member processes: {e}")))?;
     if procs.trim().is_empty() {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::ResourceBusy,
-        format!(
-            "{} holds member processes and is not the real cgroup-v2 root, so cgroup v2's \
-             'no internal processes' rule leaves no usable child cgroup once controllers are \
-             enabled there; processkit's resource limits apply only when this process runs at \
-             the real cgroup-v2 root",
-            parent.display()
-        ),
+    Err(refuse(
+        "it holds member processes and is not the real cgroup-v2 root, so cgroup v2's 'no \
+         internal processes' rule leaves no usable child cgroup once controllers are enabled \
+         there"
+            .to_string(),
     ))
 }
 
@@ -608,12 +637,12 @@ impl Cgroup {
         // exist in our child. Otherwise the write below enables them. Writing
         // `subtree_control` while the parent holds member processes (this process
         // lives there) is forbidden by cgroup v2's "no internal processes" rule
-        // and fails `EBUSY` for any non-root cgroup — a cgroup *namespace* root
-        // does NOT count (it only virtualizes the view; the cgroup still isn't the
-        // real root), so a private-cgroupns container EBUSYs just like a systemd
-        // scope. processkit does not migrate this process out of its cgroup to
-        // work around that, so when controllers are missing the write fails
-        // loudly with an honest error.
+        // for any non-root cgroup — a cgroup *namespace* root does NOT count (it
+        // only virtualizes the view; the cgroup still isn't the real root).
+        // `Cgroup::create` has already refused such a parent, so this write only
+        // runs at the real root or in an empty domain cgroup, where a failure is
+        // a delegation or permission refusal. processkit does not migrate this
+        // process out of its cgroup to work around the rule.
         let enabled =
             std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
         let to_enable = controllers_to_enable(&needed, &enabled);
@@ -1974,9 +2003,40 @@ mod tests {
     }
 
     #[test]
+    fn a_threaded_layout_or_an_unreadable_cgroup_is_refused_untouched() {
+        // A threaded cgroup (whose real `cgroup.procs` fails `EOPNOTSUPP`, here
+        // absent), a threaded domain, and a domain whose member list cannot be read.
+        let layouts: [&[(&str, &str)]; 3] = [
+            &[("cgroup.type", "threaded\n")],
+            &[("cgroup.type", "domain threaded\n"), ("cgroup.procs", "")],
+            &[("cgroup.type", "domain\n")],
+        ];
+        for layout in layouts {
+            let parent = fake_cgroup(&[layout, &[("cgroup.subtree_control", "")]].concat());
+            let err = refuse_controllers_in_populated_non_root(parent.path()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::ResourceBusy,
+                "{layout:?}: {err}"
+            );
+            let subtree = std::fs::read_to_string(parent.path().join("cgroup.subtree_control"));
+            assert_eq!(subtree.unwrap(), "", "{layout:?}");
+        }
+        // A `cgroup.type` that exists but cannot be read is not the missing root marker.
+        let unreadable = fake_cgroup(&[("cgroup.procs", "4242\n")]);
+        std::fs::create_dir(unreadable.path().join("cgroup.type")).unwrap();
+        let err = refuse_controllers_in_populated_non_root(unreadable.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+        // Neither is a parent that is no cgroup at all.
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        let err = refuse_controllers_in_populated_non_root(&gone).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    }
+
+    #[test]
     fn the_real_root_and_an_empty_cgroup_are_not_refused() {
         // The real root has no `cgroup.type`, even while it holds processes.
-        let root = fake_cgroup(&[("cgroup.procs", "1\n")]);
+        let root = fake_cgroup(&[("cgroup.controllers", "pids\n"), ("cgroup.procs", "1\n")]);
         refuse_controllers_in_populated_non_root(root.path()).unwrap();
         let empty = fake_cgroup(&[("cgroup.type", "domain\n"), ("cgroup.procs", "")]);
         refuse_controllers_in_populated_non_root(empty.path()).unwrap();
