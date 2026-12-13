@@ -455,6 +455,39 @@ fn cgroup2_root() -> Option<PathBuf> {
     None
 }
 
+/// Refuse to enable controllers in `parent` when it holds member processes and
+/// is not the real cgroup-v2 hierarchy root, without touching it.
+///
+/// cgroup v2's "no internal processes" rule makes a domain controller
+/// (`memory`, `cpu`) write fail `EBUSY` there, but a threaded controller
+/// (`pids`) is accepted: the kernel then turns `parent` into a "domain
+/// threaded" cgroup and every child cgroup into "domain invalid", which no
+/// process can join. The limit would look installed while every spawn into it
+/// fails, and the caller's own cgroup would be left modified. So the check runs
+/// before any `cgroup.subtree_control` write. Only non-root cgroups have a
+/// `cgroup.type` file, so its presence identifies a non-root parent; a cgroup
+/// namespace root has one too, as it should (it is not the real root).
+#[cfg(feature = "limits")]
+fn refuse_controllers_in_populated_non_root(parent: &Path) -> io::Result<()> {
+    if !parent.join("cgroup.type").exists() {
+        return Ok(());
+    }
+    let procs = std::fs::read_to_string(parent.join("cgroup.procs"))?;
+    if procs.trim().is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "{} holds member processes and is not the real cgroup-v2 root, so cgroup v2's \
+             'no internal processes' rule leaves no usable child cgroup once controllers are \
+             enabled there; processkit's resource limits apply only when this process runs at \
+             the real cgroup-v2 root",
+            parent.display()
+        ),
+    ))
+}
+
 struct Cgroup {
     path: PathBuf,
 }
@@ -477,6 +510,14 @@ impl Cgroup {
             .unwrap_or("/")
             .trim();
         let parent = root.join(rel.trim_start_matches('/'));
+
+        // With limits, refuse up front when the parent can't carry controllers,
+        // before anything is created or written (see
+        // `refuse_controllers_in_populated_non_root`).
+        #[cfg(feature = "limits")]
+        if limits.any() {
+            refuse_controllers_in_populated_non_root(&parent)?;
+        }
 
         // Without limits, no controllers are enabled — `cgroup.kill` needs none,
         // and that sidesteps the "no internal processes" rule. mkdir is the
@@ -518,8 +559,8 @@ impl Cgroup {
         let cg = Cgroup { path };
 
         // With limits, enable the matching controllers and write the caps. If that
-        // fails (no delegation, or the parent holds processes so it can't carry
-        // subtree_control), don't leak the dir we just made — remove it and report.
+        // fails (no delegation), don't leak the dir we just made — remove it and
+        // report.
         #[cfg(feature = "limits")]
         if limits.any()
             && let Err(e) = cg.apply_limits(&parent, limits)
@@ -535,10 +576,11 @@ impl Cgroup {
     /// makes the limit interface files appear in our child cgroup), then write the
     /// limit values. Here `parent` is this process's own cgroup (the child is
     /// created under it), so per cgroup v2's "no internal processes" rule the
-    /// enable succeeds only when `parent` is the *real* cgroup-v2 hierarchy root (a
-    /// cgroup namespace root does not count); otherwise it fails fast with an
-    /// honest error. The crate does not migrate this process out of its cgroup to
-    /// work around the rule.
+    /// enable yields a usable child only when `parent` is the *real* cgroup-v2
+    /// hierarchy root (a cgroup namespace root does not count); `Cgroup::create`
+    /// refuses every other populated parent before this runs
+    /// (`refuse_controllers_in_populated_non_root`). The crate does not migrate
+    /// this process out of its cgroup to work around the rule.
     ///
     /// Any controller enablement is deliberately NOT reverted on `Drop`: the
     /// parent cgroup is shared (sibling groups, other processes of this same
@@ -1907,7 +1949,38 @@ mod fail_safe_tests {
 
 #[cfg(all(test, feature = "limits"))]
 mod tests {
-    use super::{controllers_to_enable, cpu_max_value};
+    use super::{controllers_to_enable, cpu_max_value, refuse_controllers_in_populated_non_root};
+
+    /// A stand-in cgroup directory holding the given control files.
+    fn fake_cgroup(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_populated_non_root_parent_is_refused_untouched() {
+        let parent = fake_cgroup(&[
+            ("cgroup.type", "domain\n"),
+            ("cgroup.procs", "4242\n"),
+            ("cgroup.subtree_control", ""),
+        ]);
+        let err = refuse_controllers_in_populated_non_root(parent.path()).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy);
+        let subtree = std::fs::read_to_string(parent.path().join("cgroup.subtree_control"));
+        assert_eq!(subtree.unwrap(), "");
+    }
+
+    #[test]
+    fn the_real_root_and_an_empty_cgroup_are_not_refused() {
+        // The real root has no `cgroup.type`, even while it holds processes.
+        let root = fake_cgroup(&[("cgroup.procs", "1\n")]);
+        refuse_controllers_in_populated_non_root(root.path()).unwrap();
+        let empty = fake_cgroup(&[("cgroup.type", "domain\n"), ("cgroup.procs", "")]);
+        refuse_controllers_in_populated_non_root(empty.path()).unwrap();
+    }
 
     #[test]
     fn cpu_max_formats_quota_and_period() {

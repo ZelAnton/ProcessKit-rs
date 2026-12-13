@@ -18,7 +18,12 @@ to a dated version section.
 -
 
 ### Fixed
--
+- Refuse resource limits as `Unenforceable` on Linux when this process's own
+  cgroup holds processes and is not the real cgroup-v2 root, before writing
+  `cgroup.subtree_control`. A `pids`-only limit was previously accepted there:
+  the kernel turned the caller's cgroup "domain threaded" and the limit cgroup
+  "domain invalid", so every spawn into the group failed and the caller's cgroup
+  stayed modified.
 
 ## [2.2.5] - 2026-07-13
 

@@ -47,6 +47,56 @@ async fn limits_are_enforced_or_rejected_per_platform() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "creates an OS cgroup with a process-count limit"]
+async fn linux_limits_in_a_populated_non_root_cgroup_are_refused_untouched() {
+    use crate::common::sleeper;
+
+    // This process lives in its own cgroup, so that cgroup is populated. Unless
+    // it is the real cgroup-v2 root (the only cgroup without a `cgroup.type`),
+    // a limit must be refused as `Unenforceable` without modifying it — even a
+    // `pids` limit, which the kernel would accept there while leaving every
+    // child cgroup unjoinable.
+    let Some(rel) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))
+        })
+    else {
+        eprintln!("skipping: no cgroup v2 membership");
+        return;
+    };
+    let own = std::path::Path::new("/sys/fs/cgroup").join(rel.trim().trim_start_matches('/'));
+    let read = |name: &str| std::fs::read_to_string(own.join(name)).ok();
+    let (type_before, subtree_before) = (read("cgroup.type"), read("cgroup.subtree_control"));
+
+    let res = ProcessGroup::with_options(ProcessGroupOptions::default().max_processes(4));
+    if type_before.is_some() {
+        match res {
+            Err(Error::ResourceLimit { kind, reason, .. }) => {
+                assert_eq!(kind, LimitKind::Processes);
+                assert_eq!(reason, LimitReason::Unenforceable);
+            }
+            other => panic!("a populated non-root cgroup must refuse the limit: {other:?}"),
+        }
+        assert_eq!(read("cgroup.type"), type_before, "cgroup.type was modified");
+        assert_eq!(
+            read("cgroup.subtree_control"),
+            subtree_before,
+            "cgroup.subtree_control was modified"
+        );
+    } else if let Ok(group) = res {
+        // At the real root the limit installs and a child can join it.
+        assert!(matches!(group.mechanism(), Mechanism::CgroupV2));
+        group
+            .start(&sleeper())
+            .await
+            .expect("a child joins the limited cgroup");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 #[ignore = "creates a group and asserts the cgroup→pgroup fallback contains a real child"]
 async fn linux_cgroup_or_pgroup_fallback_is_observable_and_contains() {
     use std::time::{Duration, Instant};
