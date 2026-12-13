@@ -455,6 +455,20 @@ fn cgroup2_root() -> Option<PathBuf> {
     None
 }
 
+/// This process's own cgroup on the cgroup v2 mount ([`cgroup2_root`]): on v2,
+/// `/proc/self/cgroup` is a single `0::<path>` line.
+fn own_cgroup() -> io::Result<PathBuf> {
+    let root = cgroup2_root()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "cgroup v2 not mounted"))?;
+    let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
+    let rel = self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .unwrap_or("/")
+        .trim();
+    Ok(root.join(rel.trim_start_matches('/')))
+}
+
 /// Refuse to enable controllers in `parent` unless it is the real cgroup-v2
 /// hierarchy root or an empty domain cgroup, without touching it.
 ///
@@ -523,22 +537,11 @@ struct Cgroup {
 
 impl Cgroup {
     fn create(#[cfg(feature = "limits")] limits: &ResourceLimits) -> io::Result<Self> {
-        // Locate the cgroup v2 (unified) mount root. The common case is
+        // Our own cgroup, on the cgroup v2 (unified) mount. The common case is
         // `/sys/fs/cgroup` (pure v2), but a systemd **hybrid** host mounts the v2
         // hierarchy at `/sys/fs/cgroup/unified` — checking only the former (C5)
         // would fall back to pgroup despite a usable v2 tree.
-        let root = cgroup2_root()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "cgroup v2 not mounted"))?;
-        let root = root.as_path();
-
-        // Our own cgroup: on v2, `/proc/self/cgroup` is a single `0::<path>` line.
-        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
-        let rel = self_cgroup
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .unwrap_or("/")
-            .trim();
-        let parent = root.join(rel.trim_start_matches('/'));
+        let parent = own_cgroup()?;
 
         // With limits, refuse up front when the parent can't carry controllers,
         // before anything is created or written (see
@@ -1979,7 +1982,12 @@ mod fail_safe_tests {
 
 #[cfg(all(test, feature = "limits"))]
 mod tests {
-    use super::{controllers_to_enable, cpu_max_value, refuse_controllers_in_populated_non_root};
+    use super::{
+        controllers_to_enable, cpu_max_value, own_cgroup, refuse_controllers_in_populated_non_root,
+    };
+    use crate::{
+        Command, Error, LimitKind, LimitReason, Mechanism, ProcessGroup, ProcessGroupOptions,
+    };
 
     /// A stand-in cgroup directory holding the given control files.
     fn fake_cgroup(files: &[(&str, &str)]) -> tempfile::TempDir {
@@ -2055,6 +2063,79 @@ mod tests {
         refuse_controllers_in_populated_non_root(root.path()).unwrap();
         let empty = fake_cgroup(&[("cgroup.type", "domain\n"), ("cgroup.procs", "")]);
         refuse_controllers_in_populated_non_root(empty.path()).unwrap();
+    }
+
+    /// A process-count limit in this process's own cgroup, resolved by the
+    /// backend's `own_cgroup`. That cgroup holds this process, so unless it is
+    /// the real cgroup-v2 root (the only cgroup without a `cgroup.type`) the
+    /// limit must be refused as `Unenforceable` and leave the cgroup unmodified;
+    /// at the real root it must install and admit a child.
+    ///
+    /// `PROCESSKIT_EXPECT_CGROUP` names the layout a run was set up to prove,
+    /// `real-root` or `populated-non-root`, and the test fails when the layout
+    /// differs, so a run whose placement at the root failed cannot pass through
+    /// the refusal branch. Unset, the observed layout selects the branch.
+    #[tokio::test]
+    #[ignore = "creates an OS cgroup with a process-count limit"]
+    async fn a_process_count_limit_installs_only_at_the_real_root() {
+        let own = own_cgroup().expect("unsupported fixture layout: no cgroup v2 hierarchy");
+        let read = |name: &str| {
+            std::fs::read_to_string(own.join(name))
+                .unwrap_or_else(|e| panic!("read {}: {e}", own.join(name).display()))
+        };
+        let type_before = match std::fs::read_to_string(own.join("cgroup.type")) {
+            Ok(cgroup_type) => Some(cgroup_type),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("read {}/cgroup.type: {e}", own.display()),
+        };
+        let observed = match type_before {
+            None => "real-root",
+            Some(_) => "populated-non-root",
+        };
+        if let Ok(expected) = std::env::var("PROCESSKIT_EXPECT_CGROUP") {
+            assert_eq!(
+                expected,
+                observed,
+                "this run was set up for another cgroup layout ({})",
+                own.display()
+            );
+        }
+        let subtree_before = read("cgroup.subtree_control");
+        if type_before.is_none() {
+            assert!(
+                read("cgroup.controllers")
+                    .split_whitespace()
+                    .any(|c| c == "pids"),
+                "unsupported fixture layout: the real root offers no pids controller"
+            );
+        }
+
+        let res = ProcessGroup::with_options(ProcessGroupOptions::default().max_processes(4));
+        match type_before {
+            Some(type_before) => {
+                match res {
+                    Err(Error::ResourceLimit { kind, reason, .. }) => {
+                        assert_eq!(kind, LimitKind::Processes);
+                        assert_eq!(reason, LimitReason::Unenforceable);
+                    }
+                    other => panic!("a populated non-root cgroup must refuse the limit: {other:?}"),
+                }
+                assert_eq!(read("cgroup.type"), type_before, "cgroup.type was modified");
+                assert_eq!(
+                    read("cgroup.subtree_control"),
+                    subtree_before,
+                    "cgroup.subtree_control was modified"
+                );
+            }
+            None => {
+                let group = res.expect("at the real cgroup-v2 root the limit installs");
+                assert!(matches!(group.mechanism(), Mechanism::CgroupV2));
+                group
+                    .start(&Command::new("sleep").arg("30"))
+                    .await
+                    .expect("a child joins the limited cgroup");
+            }
+        }
     }
 
     #[test]
