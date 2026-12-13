@@ -634,15 +634,16 @@ impl Cgroup {
         // cgroup-v2 hierarchy root — the one cgroup that may carry controllers
         // despite holding this process), the write is skipped, and that is also
         // the only way the limit interface files (`memory.max`, …) can already
-        // exist in our child. Otherwise the write below enables them. Writing
-        // `subtree_control` while the parent holds member processes (this process
-        // lives there) is forbidden by cgroup v2's "no internal processes" rule
-        // for any non-root cgroup — a cgroup *namespace* root does NOT count (it
-        // only virtualizes the view; the cgroup still isn't the real root).
-        // `Cgroup::create` has already refused such a parent, so this write only
-        // runs at the real root or in an empty domain cgroup, where a failure is
-        // a delegation or permission refusal. processkit does not migrate this
-        // process out of its cgroup to work around the rule.
+        // exist in our child. Otherwise the write below enables them. In a
+        // populated non-root cgroup (this process lives in the parent; a cgroup
+        // *namespace* root does NOT count as the root) cgroup v2's "no internal
+        // processes" rule rejects a domain controller (`memory`) and leaves a
+        // threaded one (`pids`, `cpu`) unusable, as
+        // `refuse_controllers_in_populated_non_root` explains. `Cgroup::create`
+        // has already refused such a parent, so this write only runs at the real
+        // root or in an empty domain cgroup, where a failure is a delegation or
+        // permission refusal. processkit does not migrate this process out of
+        // its cgroup to work around the rule.
         let enabled =
             std::fs::read_to_string(parent.join("cgroup.subtree_control")).unwrap_or_default();
         let to_enable = controllers_to_enable(&needed, &enabled);
@@ -2022,15 +2023,29 @@ mod tests {
             let subtree = std::fs::read_to_string(parent.path().join("cgroup.subtree_control"));
             assert_eq!(subtree.unwrap(), "", "{layout:?}");
         }
-        // A `cgroup.type` that exists but cannot be read is not the missing root marker.
-        let unreadable = fake_cgroup(&[("cgroup.procs", "4242\n")]);
-        std::fs::create_dir(unreadable.path().join("cgroup.type")).unwrap();
-        let err = refuse_controllers_in_populated_non_root(unreadable.path()).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
-        // Neither is a parent that is no cgroup at all.
+        // A parent that is no cgroup at all is refused too.
         let gone = tempfile::tempdir().unwrap().path().join("gone");
         let err = refuse_controllers_in_populated_non_root(&gone).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+    }
+
+    #[test]
+    fn a_root_marker_lookup_error_is_not_the_missing_root_marker() {
+        // A populated cgroup that otherwise looks like the real root, whose
+        // `cgroup.type` lookup fails with an error other than `NotFound`
+        // (`ELOOP`): it cannot be told apart from a non-root cgroup, so it is
+        // refused untouched.
+        let parent = fake_cgroup(&[
+            ("cgroup.controllers", "pids\n"),
+            ("cgroup.procs", "4242\n"),
+            ("cgroup.subtree_control", ""),
+        ]);
+        std::os::unix::fs::symlink("cgroup.type", parent.path().join("cgroup.type")).unwrap();
+        let err = refuse_controllers_in_populated_non_root(parent.path())
+            .expect_err("an unreadable root marker must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::ResourceBusy, "{err}");
+        let subtree = std::fs::read_to_string(parent.path().join("cgroup.subtree_control"));
+        assert_eq!(subtree.unwrap(), "");
     }
 
     #[test]
