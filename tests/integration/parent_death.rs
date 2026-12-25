@@ -248,7 +248,7 @@ mod owner_death {
     /// A `SIGKILL`ed direct child briefly lingers as a zombie until init reaps
     /// it, and a bare `kill(pid, 0)` would report that zombie as alive — so the
     /// "was the child cleaned up?" check must exclude state `Z`.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn is_running(pid: u32) -> bool {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             return false; // gone entirely
@@ -363,9 +363,10 @@ mod owner_death {
         let scope = Command::kill_on_parent_death_scope();
         match scope {
             ParentDeathCleanup::DirectChildOnly => {
-                // Linux: the direct child dies with the owner; the grandchild,
-                // reparented to init, keeps running in the leaked group.
-                #[cfg(target_os = "linux")]
+                // Linux / Android: the direct child dies with the owner; the
+                // grandchild, reparented to init, keeps running in the leaked
+                // group.
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
                     let child_cleaned =
                         poll_bool(Duration::from_secs(15), || !is_running(ready.child_pid)).await;

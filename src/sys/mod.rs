@@ -268,11 +268,11 @@ pub(crate) struct SpawnOptions {
     /// no-op (Unix graceful teardown already has a real signal tier).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub windows_new_process_group: bool,
-    /// Arm `PR_SET_PDEATHSIG(SIGKILL)` on the direct child. Only the Linux
-    /// backend consults it — Windows already kills the tree when the parent
-    /// dies (job handle closes), macOS/BSD have no equivalent; both are
+    /// Arm `PR_SET_PDEATHSIG(SIGKILL)` on the direct child. Consulted by the
+    /// Linux and Android backends — Windows already kills the tree when the
+    /// parent dies (job handle closes), macOS/BSD have no equivalent; both are
     /// documented on [`Command::kill_on_parent_death`](crate::Command::kill_on_parent_death).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub kill_on_parent_death: bool,
     /// Spawn the child under a pseudo-terminal instead of three independent
     /// pipes (`openpty` on Unix, `CreatePseudoConsole` ConPTY on Windows) — the
@@ -307,6 +307,72 @@ compile_error!(
 // Exactly one platform module is compiled per target. Each defines an `imp::Job`
 // with the same inherent methods plus a kill-on-close `Drop`.
 //
+/// Register the `PR_SET_PDEATHSIG(SIGKILL)` `pre_exec` hook on `cmd` when
+/// `opts.kill_on_parent_death` is set.
+///
+/// Call this after containment hooks: `pre_exec` hooks run in registration
+/// order, and a child that dies unprotected inside its container beats one
+/// protected outside it. The spawner's pid is captured here, pre-fork, so the
+/// child can detect a parent that died before the `prctl` ran (see
+/// [`arm_pdeathsig`]).
+///
+/// NOTE: `PR_SET_PDEATHSIG` tracks the death of *this calling thread*, not the
+/// process — see the caveat on [`arm_pdeathsig`].
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn arm_pdeathsig_if_requested(cmd: &mut Command, opts: &SpawnOptions) {
+    use std::os::unix::process::CommandExt as _;
+
+    if opts.kill_on_parent_death {
+        let spawner_pid = std::process::id();
+        // SAFETY: `arm_pdeathsig` calls only async-signal-safe functions
+        // (`prctl`/`getppid`/`_exit`).
+        unsafe {
+            cmd.as_std_mut()
+                .pre_exec(move || arm_pdeathsig(spawner_pid));
+        }
+    }
+}
+
+/// Arm `PR_SET_PDEATHSIG(SIGKILL)` so the kernel kills this child when the
+/// spawning thread dies, then close the parent-died-before-arming race: if
+/// `getppid()` no longer reports `spawner_pid` (captured in the parent before
+/// the fork), the parent died in the window and the signal will never fire —
+/// exit immediately instead. Comparing against the captured pid (never the
+/// literal `1`) keeps the guard correct when the spawner itself *is* PID 1 —
+/// a container entrypoint, exactly where this hardening matters most.
+/// Runs in the forked child after `fork()` and before `exec()`.
+///
+/// # Caveat: thread death, not process death
+///
+/// `PR_SET_PDEATHSIG` fires when the *thread* that called `fork()` dies, not
+/// when the parent *process* exits. The `getppid()` guard above only closes
+/// the "parent process already dead before arming" race — it does nothing
+/// for the case where the spawning thread itself is later torn down while
+/// the ProcessKit process stays alive (e.g. an async runtime retiring the
+/// blocking/worker thread that performed the fork). In that scenario the
+/// kernel would prematurely `SIGKILL` a still-wanted child. Today's
+/// multi-threaded tokio worker threads live for the whole process, so this
+/// is latent, but any future spawn path on a transient thread would need to
+/// either pin the fork to a long-lived thread or re-derive this guard.
+///
+/// # Safety
+///
+/// Must stay async-signal-safe: it calls only `prctl`/`getppid`/`_exit` —
+/// no allocation, no locks.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn arm_pdeathsig(spawner_pid: u32) -> io::Result<()> {
+    // SAFETY: prctl(PR_SET_PDEATHSIG)/getppid/_exit are async-signal-safe.
+    unsafe {
+        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::getppid() as u32 != spawner_pid {
+            libc::_exit(0);
+        }
+    }
+    Ok(())
+}
+
 // The arms are mutually exclusive by construction, so at most one `path` ever
 // applies: `windows` and `unix` are disjoint, `target_os = "freebsd"` implies
 // `unix` and excludes `linux`, and the final catch-all subtracts both

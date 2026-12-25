@@ -63,6 +63,10 @@ impl Job {
         cmd: &mut Command,
         opts: &crate::sys::SpawnOptions,
     ) -> io::Result<Child> {
+        // Android shares Linux's PR_SET_PDEATHSIG even though it uses the
+        // POSIX process-group backend instead of cgroups.
+        #[cfg(target_os = "android")]
+        super::arm_pdeathsig_if_requested(cmd, opts);
         self.group.spawn(cmd, opts)
     }
 
@@ -85,6 +89,8 @@ impl Job {
             cmd,
             opts,
             |c, o| {
+                #[cfg(target_os = "android")]
+                super::arm_pdeathsig_if_requested(c, o);
                 let (child, spare) = self.group.spawn_displacing_spare(c, o)?;
                 displaced.set(spare);
                 Ok(child)
