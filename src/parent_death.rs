@@ -29,7 +29,7 @@
 /// | Platform | Scope | Mechanism |
 /// |---|---|---|
 /// | Windows | [`WholeTree`](Self::WholeTree) | The kernel closes the Job Object handle when the owner dies and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` reaps the whole tree — guaranteed regardless of the knob. |
-/// | Linux | [`DirectChildOnly`](Self::DirectChildOnly) | `PR_SET_PDEATHSIG(SIGKILL)` reaches only the **direct child**; with the owner gone nothing triggers `cgroup.kill`, so grandchildren survive. |
+/// | Linux / Android | [`DirectChildOnly`](Self::DirectChildOnly) | `PR_SET_PDEATHSIG(SIGKILL)` reaches only the **direct child**; with the owner gone nothing triggers `cgroup.kill`, so grandchildren survive. |
 /// | macOS / the BSDs | [`Unsupported`](Self::Unsupported) | No `pdeathsig` equivalent exists, so an abrupt owner death triggers no cleanup at all. |
 ///
 /// Non-exhaustive: a future platform — or a future whole-tree Linux mechanism —
@@ -42,7 +42,7 @@ pub enum ParentDeathCleanup {
     /// kill-on-close (the kernel closes the last job handle on owner death).
     WholeTree,
     /// Only the **direct child** is killed; grandchildren and deeper
-    /// descendants survive the owner's abrupt death. Linux, via
+    /// descendants survive the owner's abrupt death. Linux and Android, via
     /// `PR_SET_PDEATHSIG` — it reaches the direct child alone, and with the
     /// owner gone nothing tears the surviving cgroup/process group down.
     DirectChildOnly,

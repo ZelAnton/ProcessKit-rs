@@ -693,19 +693,20 @@ impl Command {
     /// | Platform | Effect |
     /// |---|---|
     /// | Windows | Already guaranteed regardless of this knob: the kernel closes the Job Object handle when the parent dies, and kill-on-close takes the whole tree. Documented no-op. |
-    /// | Linux | `prctl(PR_SET_PDEATHSIG, SIGKILL)` on the **direct child only** — grandchildren are not covered (with the parent gone, nothing tears the cgroup/pgroup down). |
+    /// | Linux / Android | `prctl(PR_SET_PDEATHSIG, SIGKILL)` on the **direct child only** — grandchildren are not covered (with the parent gone, nothing tears the cgroup/pgroup down). |
     /// | macOS / BSD / other | No `pdeathsig` equivalent — does nothing (the graceful-exit guarantee via `Drop` still holds). |
     ///
     /// The reach of this hardening on the current platform is reported honestly
     /// by [`kill_on_parent_death_scope`](Self::kill_on_parent_death_scope) as a
     /// [`ParentDeathCleanup`] — [`WholeTree`](ParentDeathCleanup::WholeTree) on
     /// Windows, [`DirectChildOnly`](ParentDeathCleanup::DirectChildOnly) on
-    /// Linux, [`Unsupported`](ParentDeathCleanup::Unsupported) on macOS/BSD — so
+    /// Linux / Android, [`Unsupported`](ParentDeathCleanup::Unsupported) on
+    /// macOS/BSD — so
     /// a caller can surface the real scope instead of overpromising a whole-tree
     /// guarantee. This is best-effort hardening for **abrupt** owner death only;
     /// ordinary graceful teardown (`Drop`) still kills the whole tree everywhere.
     ///
-    /// Two honest Linux caveats:
+    /// Two honest Linux / Android caveats:
     /// - The death signal fires when the spawning **thread** dies, not only the
     ///   process — on a multi-threaded tokio runtime, a worker thread retired
     ///   while the child lives would kill it early (for the strongest guarantee
@@ -735,8 +736,8 @@ impl Command {
     /// [`WholeTree`](ParentDeathCleanup::WholeTree) on Windows (the kernel
     /// closes the Job Object handle on owner death and kill-on-close reaps the
     /// whole tree), [`DirectChildOnly`](ParentDeathCleanup::DirectChildOnly) on
-    /// Linux (`PR_SET_PDEATHSIG` reaches only the direct child; grandchildren
-    /// survive), and [`Unsupported`](ParentDeathCleanup::Unsupported) on macOS /
+    /// Linux / Android (`PR_SET_PDEATHSIG` reaches only the direct child;
+    /// grandchildren survive), and [`Unsupported`](ParentDeathCleanup::Unsupported) on macOS /
     /// the BSDs (no `pdeathsig` equivalent). Fixed per target at build time — it
     /// does not depend on whether [`kill_on_parent_death`] was called or on any
     /// runtime state — so it is an associated function, not a method on a built
@@ -751,7 +752,7 @@ impl Command {
             // Job Object kill-on-close: the kernel reaps the whole tree when the
             // owner's last job handle closes on death.
             ParentDeathCleanup::WholeTree
-        } else if cfg!(target_os = "linux") {
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
             // PR_SET_PDEATHSIG(SIGKILL) fires on the direct child only; nothing
             // tears the surviving cgroup/pgroup down once the owner is gone.
             ParentDeathCleanup::DirectChildOnly
@@ -4990,9 +4991,9 @@ mod tests {
         let scope = Command::kill_on_parent_death_scope();
         #[cfg(windows)]
         assert_eq!(scope, ParentDeathCleanup::WholeTree);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(scope, ParentDeathCleanup::DirectChildOnly);
-        #[cfg(all(unix, not(target_os = "linux")))]
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         assert_eq!(scope, ParentDeathCleanup::Unsupported);
     }
 
