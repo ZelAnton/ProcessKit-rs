@@ -22,7 +22,7 @@ use crate::signal::Signal;
 use crate::soft_stop::SoftStopScope;
 #[cfg(feature = "stats")]
 use crate::stats::ProcessGroupStats;
-use crate::sys::Job;
+use crate::sys::{Job, SpawnOptions};
 
 /// Tuning for a [`ProcessGroup`] — graceful-shutdown timing and (with the
 /// `limits` feature) resource limits.
@@ -265,23 +265,21 @@ impl ProcessGroup {
     /// is bad, permission is denied, and so on. (This raw path reports every
     /// launch failure as [`crate::ErrorReason::Spawn`]; the `Command`-driven run helpers, by
     /// contrast, translate a not-found program into [`crate::ErrorReason::NotFound`].)
-    pub fn spawn(&self, mut cmd: Command) -> Result<Child> {
-        self.spawn_with_options(&mut cmd, &crate::sys::SpawnOptions::default())
+    pub fn spawn(&self, cmd: Command) -> Result<Child> {
+        self.spawn_with_options(cmd, SpawnOptions::default())
     }
 
-    /// `spawn`, carrying the per-spawn knobs a raw `tokio::process::Command`
-    /// can't (extra Windows creation flags; the setsid/process-group
-    /// coordination). The `Command`-driven launch path.
-    pub(crate) fn spawn_with_options(
-        &self,
-        cmd: &mut Command,
-        opts: &crate::sys::SpawnOptions,
-    ) -> Result<Child> {
-        let child = self
-            .job
-            .spawn(cmd, opts)
-            .map_err(|source| Error::spawn(program_name(cmd), source))?;
-        Ok(child)
+    /// Spawn a raw Tokio command with options for this child only.
+    /// On Windows, [`SpawnOptions::create_no_window`] adds `CREATE_NO_WINDOW`
+    /// to the flags that keep the child suspended until it joins the job.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`spawn`](Self::spawn).
+    pub fn spawn_with_options(&self, mut cmd: Command, options: SpawnOptions) -> Result<Child> {
+        self.job
+            .spawn(&mut cmd, &options)
+            .map_err(|source| Error::spawn(program_name(&cmd), source))
     }
 
     /// `spawn_with_options` under a pseudo-terminal (the

@@ -424,6 +424,7 @@ pub use supervisor::{
     GiveUpAttempt, RestartPolicy, StopReason, SupervisionEvent, SupervisionEvents,
     SupervisionOutcome, SupervisionSession, SupervisionStatus, Supervisor,
 };
+pub use sys::SpawnOptions;
 
 use std::ffi::OsStr;
 

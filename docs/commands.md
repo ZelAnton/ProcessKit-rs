@@ -947,7 +947,9 @@ capture, the `ProcessResult`/`RunningProcess` verbs, and the per-run
 own the bare [`tokio::process::Child`] — draining its pipes and reaping it are
 your job. (On Windows, `spawn` re-sets creation flags for a race-free
 job assignment, so a creation flag left on the raw command is overwritten there;
-prefer the typed `create_no_window` on a high-level launch path — see
+to avoid a console window, use
+`group.spawn_with_options(cmd, SpawnOptions::default().create_no_window())`
+or call `create_no_window()` on a high-level command. See
 [Process groups](process-groups.md) for the full raw-`spawn` contract.)
 
 [`tokio::process::Command`]: https://docs.rs/tokio/latest/tokio/process/struct.Command.html

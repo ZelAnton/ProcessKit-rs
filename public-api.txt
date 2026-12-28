@@ -1373,6 +1373,7 @@ pub async fn processkit::ProcessGroup::shutdown_ref(&self) -> processkit::Result
 pub fn processkit::ProcessGroup::signal(&self, processkit::Signal) -> processkit::Result<()>
 pub fn processkit::ProcessGroup::soft_stop_scope(&self) -> processkit::SoftStopScope
 pub fn processkit::ProcessGroup::spawn(&self, tokio::process::Command) -> processkit::Result<tokio::process::Child>
+pub fn processkit::ProcessGroup::spawn_with_options(&self, tokio::process::Command, processkit::SpawnOptions) -> processkit::Result<tokio::process::Child>
 pub fn processkit::ProcessGroup::stats(&self) -> processkit::Result<processkit::ProcessGroupStats>
 pub async fn processkit::ProcessGroup::stop(&self, core::time::Duration, bool) -> processkit::Result<processkit::ShutdownReport>
 pub fn processkit::ProcessGroup::suspend(&self) -> processkit::Result<()>
@@ -1653,6 +1654,23 @@ impl core::marker::Unpin for processkit::ShutdownReport
 impl core::marker::UnsafeUnpin for processkit::ShutdownReport
 impl core::panic::unwind_safe::RefUnwindSafe for processkit::ShutdownReport
 impl core::panic::unwind_safe::UnwindSafe for processkit::ShutdownReport
+pub struct processkit::SpawnOptions
+impl processkit::SpawnOptions
+pub fn processkit::SpawnOptions::create_no_window(self) -> Self
+impl core::clone::Clone for processkit::SpawnOptions
+pub fn processkit::SpawnOptions::clone(&self) -> processkit::SpawnOptions
+impl core::default::Default for processkit::SpawnOptions
+pub fn processkit::SpawnOptions::default() -> processkit::SpawnOptions
+impl core::fmt::Debug for processkit::SpawnOptions
+pub fn processkit::SpawnOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for processkit::SpawnOptions
+impl core::marker::Freeze for processkit::SpawnOptions
+impl core::marker::Send for processkit::SpawnOptions
+impl core::marker::Sync for processkit::SpawnOptions
+impl core::marker::Unpin for processkit::SpawnOptions
+impl core::marker::UnsafeUnpin for processkit::SpawnOptions
+impl core::panic::unwind_safe::RefUnwindSafe for processkit::SpawnOptions
+impl core::panic::unwind_safe::UnwindSafe for processkit::SpawnOptions
 pub struct processkit::StatsSampler<'a>
 impl core::fmt::Debug for processkit::StatsSampler<'_>
 pub fn processkit::StatsSampler<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result

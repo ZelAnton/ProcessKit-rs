@@ -1257,3 +1257,36 @@ mod nested_job {
         std::fs::rename(&tmp, path)
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "starts a console child"]
+async fn raw_spawn_without_a_window_keeps_piped_output() {
+    let group = ProcessGroup::new().expect("create group");
+    let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "groups::probe_console_window",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("PROCESSKIT_PROBE_CONSOLE", "1")
+    .stdout(std::process::Stdio::piped());
+    let options = processkit::SpawnOptions::default().create_no_window();
+    let child = group.spawn_with_options(cmd, options).expect("spawn child");
+    let result = child.wait_with_output().await.expect("read child output");
+    assert!(result.status.success(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("no console attached"));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "child process for the no-window test"]
+fn probe_console_window() {
+    if std::env::var_os("PROCESSKIT_PROBE_CONSOLE").is_none() {
+        return;
+    }
+    // SAFETY: the call reads the current process's console handle.
+    assert!(unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null());
+    println!("no console attached");
+}

@@ -772,8 +772,7 @@ impl Command {
     /// [`ProcessGroup::spawn`](crate::ProcessGroup::spawn) escape hatch still
     /// overwrites creation flags (see its docs).
     pub fn create_no_window(mut self) -> Self {
-        // CREATE_NO_WINDOW, as a literal so the field exists on every platform.
-        self.creation_flags_extra |= 0x0800_0000;
+        self.creation_flags_extra |= crate::sys::CREATE_NO_WINDOW;
         self
     }
 

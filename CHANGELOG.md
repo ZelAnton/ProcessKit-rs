@@ -12,7 +12,9 @@ to a dated version section.
 ## [Unreleased]
 
 ### Added
--
+
+- Add `ProcessGroup::spawn_with_options` to run raw Tokio commands without a
+  console window on Windows.
 
 ### Changed
 
