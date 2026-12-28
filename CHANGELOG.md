@@ -24,6 +24,7 @@ to a dated version section.
 
 - Count active processors across all Windows processor groups when setting or updating a CPU
   quota. Counting only one group could let a job exceed its requested quota.
+- Verify CPU affinity before resuming a Windows child. A mismatch fails the spawn.
 - Preserve a dropped interactive PTY stdin's EOF request across temporary
   backpressure. Unix now completes a partial two-byte VEOF gesture from a
   reactor-owned master duplicate, and the Windows ConPTY bridge latches Drop

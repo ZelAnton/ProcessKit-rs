@@ -68,8 +68,8 @@ use windows_sys::Win32::System::Threading::GetProcessTimes;
 #[cfg(feature = "limits")]
 use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, OpenThread, ResumeThread, SetProcessAffinityMask,
-    THREAD_SUSPEND_RESUME,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetProcessAffinityMask, OpenThread, ResumeThread,
+    SetProcessAffinityMask, THREAD_SUSPEND_RESUME,
 };
 #[cfg(feature = "process-control")]
 use windows_sys::Win32::System::Threading::{
@@ -490,6 +490,31 @@ fn set_information_job_object<T>(
     }
 }
 
+/// An enclosing job can override a successful affinity request.
+fn apply_process_affinity(process: HANDLE, mask: usize) -> io::Result<()> {
+    // SAFETY: the caller holds `process` open with query and set rights.
+    if unsafe { SetProcessAffinityMask(process, mask) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut applied = 0usize;
+    let mut system = 0usize;
+    // SAFETY: the out pointers are live, and the handle is as above.
+    if unsafe { GetProcessAffinityMask(process, &mut applied, &mut system) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    verify_affinity(mask, applied)
+}
+
+fn verify_affinity(mask: usize, applied: usize) -> io::Result<()> {
+    if applied != mask {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("requested affinity {mask:#x}, effective affinity {applied:#x}"),
+        ));
+    }
+    Ok(())
+}
+
 impl Job {
     pub(crate) fn new(#[cfg(feature = "limits")] limits: &ResourceLimits) -> io::Result<Self> {
         // SAFETY: null name/attributes request an unnamed job with defaults.
@@ -711,12 +736,10 @@ impl Job {
             // The reaper kills the still-suspended child as `guard` drops.
             return Err(io::Error::last_os_error());
         }
-        if let Some(mask) = opts.cpu_affinity
-            && unsafe { SetProcessAffinityMask(handle as HANDLE, mask) } == 0
-        {
+        if let Some(mask) = opts.cpu_affinity {
             // Still suspended and owned by `guard`; a rejected mask cannot leak
             // or briefly run with the inherited affinity.
-            return Err(io::Error::last_os_error());
+            apply_process_affinity(handle as HANDLE, mask)?;
         }
         // Contained — release the primary thread. A failure here would strand a
         // suspended-but-contained process; the reaper kills it as `guard` drops.
@@ -760,10 +783,8 @@ impl Job {
         if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if let Some(mask) = opts.cpu_affinity
-            && unsafe { SetProcessAffinityMask(process, mask) } == 0
-        {
-            return Err(io::Error::last_os_error());
+        if let Some(mask) = opts.cpu_affinity {
+            apply_process_affinity(process, mask)?;
         }
         resume_thread_handle(primary_thread)?;
 
@@ -2654,6 +2675,15 @@ mod thread_resume_tests {
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    #[test]
+    fn affinity_must_match_the_requested_mask() {
+        super::verify_affinity(3, 3).unwrap();
+        for effective in [0, 1, 7] {
+            let error = super::verify_affinity(3, effective).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
 
     /// The exit code the fixture child reports once it is actually resumed. A
     /// still-suspended child never exits at all, so observing this code is proof

@@ -625,7 +625,8 @@ downgrading to a lower priority.
 `cpu_affinity` accepts logical CPU indices. Linux applies a `cpu_set_t` with
 `sched_setaffinity` before `exec`; Windows calls `SetProcessAffinityMask` after
 race-free Job assignment while the child is still suspended (the ConPTY launch
-does the same), then resumes it. Descendants inherit the mask, though a child
+does the same). ProcessKit reads the mask back before resuming the child.
+A mismatch fails the spawn. Descendants inherit the mask, though a child
 with sufficient rights may later change its own. Empty or unrepresentable sets
 fail before user code runs; an OS-rejected processor fails the spawn. macOS/BSD
 return `ErrorReason::Unsupported`. The Windows API is one processor-group mask,
