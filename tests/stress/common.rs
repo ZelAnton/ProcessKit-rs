@@ -65,7 +65,9 @@ pub(crate) fn line_emitter(n: u32) -> Command {
 /// fail the test.
 pub(crate) fn long_sleeper() -> Command {
     if cfg!(windows) {
-        Command::new("ping").args(["-n", "91", "127.0.0.1"])
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("Start-Sleep -Seconds 90")
     } else {
         Command::new("sleep").arg("90")
     }

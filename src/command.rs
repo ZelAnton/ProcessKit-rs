@@ -598,7 +598,8 @@ impl Command {
     /// On Linux the mask is applied with `sched_setaffinity(2)` in the pre-exec
     /// child, before user code runs. On Windows it is applied with
     /// `SetProcessAffinityMask` while the child is still suspended between job
-    /// assignment and resume; the ConPTY path uses the same ordering. macOS,
+    /// assignment and resume. If the mask differs from what you specified, the
+    /// spawn fails. The same check applies to ConPTY children. macOS,
     /// BSD, and other targets return [`ErrorReason::Unsupported`] rather than
     /// silently inheriting the parent's mask.
     ///
@@ -771,8 +772,7 @@ impl Command {
     /// [`ProcessGroup::spawn`](crate::ProcessGroup::spawn) escape hatch still
     /// overwrites creation flags (see its docs).
     pub fn create_no_window(mut self) -> Self {
-        // CREATE_NO_WINDOW, as a literal so the field exists on every platform.
-        self.creation_flags_extra |= 0x0800_0000;
+        self.creation_flags_extra |= crate::sys::CREATE_NO_WINDOW;
         self
     }
 

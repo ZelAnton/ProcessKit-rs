@@ -235,12 +235,14 @@ pub(crate) mod pty;
 #[cfg(any(unix, windows))]
 pub(crate) mod merge_pipe;
 
-/// Per-spawn knobs that must reach the platform backend (the
-/// `tokio::process::Command` can't carry them: creation flags have no getter,
-/// and the pgroup backend must know about `setsid` *before* it sets a process
-/// group).
+// Keep the flag available on every platform, like the command builder.
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Options for one raw Tokio command passed to
+/// [`ProcessGroup::spawn_with_options`](crate::ProcessGroup::spawn_with_options).
+/// The defaults match [`ProcessGroup::spawn`](crate::ProcessGroup::spawn).
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SpawnOptions {
+pub struct SpawnOptions {
     /// The command carries a `setsid()` pre-exec hook: the pgroup backend must
     /// skip its `process_group(0)` (std applies setpgid before pre-exec hooks,
     /// and `setsid` fails `EPERM` for a process that is already a group
@@ -248,18 +250,18 @@ pub(crate) struct SpawnOptions {
     /// Only unix backends consult it — non-unix launches reject `setsid`
     /// upstream before a `SpawnOptions` is ever built.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub setsid: bool,
+    pub(crate) setsid: bool,
     /// Extra Windows creation flags (e.g. `CREATE_NO_WINDOW`), OR'd with the
     /// containment-required `CREATE_SUSPENDED` on the Windows backend. Only
     /// the Windows backend consults it — elsewhere the flag is a documented
     /// no-op.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub creation_flags: u32,
+    pub(crate) creation_flags: u32,
     /// Windows process-affinity mask applied while the freshly-contained child
     /// is still suspended. Unix applies affinity through the command's pre-exec
     /// hook, so only the Windows backend consumes this value.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub cpu_affinity: Option<usize>,
+    pub(crate) cpu_affinity: Option<usize>,
     /// Spawn the direct child in its own console process group
     /// (`CREATE_NEW_PROCESS_GROUP`) so the opt-in graceful teardown can address
     /// it with `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid)` before the
@@ -267,13 +269,13 @@ pub(crate) struct SpawnOptions {
     /// Only the Windows backend consults it — elsewhere it is a documented
     /// no-op (Unix graceful teardown already has a real signal tier).
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub windows_new_process_group: bool,
+    pub(crate) windows_new_process_group: bool,
     /// Arm `PR_SET_PDEATHSIG(SIGKILL)` on the direct child. Only the Linux
     /// backend consults it — Windows already kills the tree when the parent
     /// dies (job handle closes), macOS/BSD have no equivalent; both are
     /// documented on [`Command::kill_on_parent_death`](crate::Command::kill_on_parent_death).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub kill_on_parent_death: bool,
+    pub(crate) kill_on_parent_death: bool,
     /// Spawn the child under a pseudo-terminal instead of three independent
     /// pipes (`openpty` on Unix, `CreatePseudoConsole` ConPTY on Windows) — the
     /// opt-in `Command::use_pty` mode. Consulted only
@@ -283,7 +285,7 @@ pub(crate) struct SpawnOptions {
     /// the PTY child is assigned to the same job/cgroup/process group as any
     /// other child.
     #[cfg_attr(not(feature = "pty"), allow(dead_code))]
-    pub use_pty: bool,
+    pub(crate) use_pty: bool,
     /// The pseudo-terminal window size (`(cols, rows)`) for a `use_pty` spawn, or
     /// `None` to fall back to the backend default (`pty::DEFAULT_PTY_SIZE`).
     /// Set from `Command::pty_size`. Consulted only by
@@ -291,7 +293,17 @@ pub(crate) struct SpawnOptions {
     /// `use_pty` the launch never routes there, so a size configured on a non-PTY
     /// command is a documented no-op (never applied to the three-pipe spawn).
     #[cfg_attr(not(feature = "pty"), allow(dead_code))]
-    pub pty_size: Option<(u16, u16)>,
+    pub(crate) pty_size: Option<(u16, u16)>,
+}
+
+impl SpawnOptions {
+    /// Run a Windows console program without opening a console window.
+    /// Other platforms ignore this option.
+    #[must_use]
+    pub fn create_no_window(mut self) -> Self {
+        self.creation_flags |= CREATE_NO_WINDOW;
+        self
+    }
 }
 
 // processkit supports only Unix and Windows: it relies on `tokio::process` and
@@ -344,6 +356,24 @@ impl Job {
     #[cfg(not(feature = "limits"))]
     pub(crate) fn new() -> io::Result<Self> {
         imp::Job::new().map(Job)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn configure_windows_job(
+        mut self,
+        options: &crate::ProcessGroupOptions,
+    ) -> io::Result<Self> {
+        self.0.place_on_processors(&options.windows_processors)?;
+        #[cfg(feature = "limits")]
+        if options.windows_limit_messages {
+            self.0.collect_limit_messages()?;
+        }
+        Ok(self)
+    }
+
+    #[cfg(all(windows, feature = "limits"))]
+    pub(crate) fn received_limit_message(&self, kind: crate::LimitKind) -> bool {
+        self.0.received_limit_message(kind)
     }
 
     /// Replace the live job's resource limits — a **full replacement**, so an axis

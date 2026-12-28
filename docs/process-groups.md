@@ -48,6 +48,11 @@ fn main() -> processkit::Result<()> {
 `ProcessGroup` on Linux hosts without cgroup delegation (see
 [Platform support](platform-support.md)).
 
+On Windows, `ProcessGroupOptions::windows_processors` accepts one
+`(group, mask)` pair per processor group. For example, `[(0, 3), (1, 1)]`
+selects processors 0 and 1 in group 0 and processor 0 in group 1. The masks
+apply to the whole job. An enclosing job can further restrict placement.
+
 You rarely create a group explicitly for one-shot runs: every
 `Command::run()`-style call makes a private group automatically. Reach for an
 explicit group when several children should share one fate, or when you need
@@ -495,7 +500,7 @@ Per-platform machinery — and its visible differences:
 | Linux cgroup | one `cgroup.freeze` write | Atomic over the subtree; freeze is **group state** |
 | Linux pgroup, macOS/other BSD | `SIGSTOP` / `SIGCONT` broadcast | Idempotent (level-triggered) |
 | FreeBSD reaper | `SIGSTOP` / `SIGCONT` through `PROC_REAP_KILL` | Idempotent; covers the **whole subtree**, a `setsid` escapee included; a refused delivery surfaces as an `Err` |
-| Windows | per-thread `SuspendThread` walk | **Counted**: N suspends need N resumes; best-effort against mid-walk thread churn |
+| Windows | `SuspendThread` / `ResumeThread` per member via `NtGetNextThread`, with a ToolHelp snapshot fallback | **Counted**: N suspends need N resumes. The walk can miss new threads. |
 
 Two caveats that bite in practice:
 
@@ -680,7 +685,7 @@ async fn main() -> processkit::Result<()> {
 |---|---|---|---|---|
 | Memory cap | ✅ whole-tree | ✅ whole-tree (`memory.max`) | ❌ | ❌ |
 | Process-count cap | ✅ | ✅ (`pids.max`) | ❌ | ❌ |
-| CPU quota | 🟡 approximate (rate vs. total CPU) | ✅ (`cpu.max`) | ❌ | ❌ |
+| CPU quota | 🟡 approximate (% of total CPU capacity across all processor groups) | ✅ (`cpu.max`) | ❌ | ❌ |
 
 `cpu_quota` is a fraction of a **single** core (`2.0` = two cores). Limits
 need a real container; when a requested cap can't be enforced — no Job
@@ -737,7 +742,7 @@ reaper refuse any requested cap with `Unsupported` rather than silently dropping
 it, while lifting *all* caps there is a trivial success.
 
 **A failure is not a rollback.** The caps are written axis by axis — on Windows
-one Job Object call for the memory and process caps and a second for the CPU cap,
+one call for memory and process caps, one for any processor masks, one for CPU,
 on cgroup v2 `memory.max`, then `pids.max`, then `cpu.max` — and nothing about
 that is transactional. A call that fails part-way can leave the container carrying
 a *mix* of old and new caps, including an axis the request meant to lift that has
@@ -839,13 +844,18 @@ refuses the offending process without ever counting it as a member (the job
 accounting's "terminated because of a limit violation" tally is measurably
 unmoved by a real violation), the memory cap fails a *commit* rather than
 killing and is surfaced only as a live IO-completion-port notification, and the
-CPU hard cap throttles with no counter at all. Reading any of them would mean
-attaching a completion port and a drain thread to every group — new machinery on
-the containment object itself, purely for reporting — which this crate does not
-do. Inferring from `PeakJobMemoryUsed` or an exit code is refused as a guess, so
+CPU hard cap throttles with no counter at all. Peak memory use and exit codes
+cannot establish whether a limit fired, so
 a capped axis reports `Unknown` there. (On the process-group mechanism the
 answer is `Unknown` too, for a different reason: it has no accounting to read —
 and it refuses to carry a cap in the first place.)
+
+To track Windows notifications, set `windows_limit_messages(true)` on
+`ProcessGroupOptions`. One worker per enabled group records memory and
+process limit messages. For example,
+`group.received_windows_limit_message(LimitKind::Memory)` reports whether a
+memory notification arrived. Windows can delay or omit messages. It also
+forwards messages from nested jobs, so `limit_evidence()` stays unchanged.
 
 **Read it before the group goes away.** The evidence lives in the container, so
 call `limit_evidence()` while the group is still alive; dropping it (or the

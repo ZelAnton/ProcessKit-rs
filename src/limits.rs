@@ -82,7 +82,7 @@ pub struct ResourceLimits {
     /// is two cores' worth. `None` leaves CPU unbounded.
     ///
     /// On Windows the underlying hard cap is expressed against *total* system CPU
-    /// capacity, so this is converted using the host's processor count and is
+    /// capacity, so it uses the active processor count across all groups and is
     /// therefore approximate; a quota at or above the core count saturates at 100%.
     pub cpu_quota: Option<f64>,
 }

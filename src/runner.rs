@@ -1003,7 +1003,7 @@ pub(crate) async fn launch(group: &ProcessGroup, command: &Command) -> Result<Ru
         return launch_pty(group, command, tokio_cmd, opts, stdin_reservation).await;
     }
     let mut child = group
-        .spawn_with_options(&mut tokio_cmd, &opts)
+        .spawn_with_options(tokio_cmd, opts)
         .map_err(|err| map_spawn_error(command, err))?;
     // A child now exists: commit the reservation so a one-shot source is consumed
     // for good. Every failure path above returned before this point, dropping the

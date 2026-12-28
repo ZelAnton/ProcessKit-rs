@@ -13,7 +13,10 @@ use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 #[cfg(feature = "process-control")]
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, STATUS_NO_MORE_ENTRIES,
+    WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -34,13 +37,14 @@ use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JobObjectGroupInformationEx, SetInformationJobObject, TerminateJobObject,
 };
 #[cfg(feature = "limits")]
 use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JobObjectCpuRateControlInformation,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JobObjectAssociateCompletionPortInformation, JobObjectCpuRateControlInformation,
 };
 use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
@@ -63,15 +67,23 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 #[cfg(feature = "stats")]
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+#[cfg(feature = "limits")]
+use windows_sys::Win32::System::SystemServices::{
+    JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+};
 #[cfg(any(feature = "stats", feature = "process-control"))]
 use windows_sys::Win32::System::Threading::GetProcessTimes;
+#[cfg(feature = "limits")]
+use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, OpenThread, ResumeThread, SetProcessAffinityMask,
-    THREAD_SUSPEND_RESUME,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetProcessAffinityMask, OpenThread, ResumeThread,
+    SetProcessAffinityMask, THREAD_SUSPEND_RESUME,
 };
 #[cfg(feature = "process-control")]
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessIdOfThread, SuspendThread, THREAD_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessIdOfThread, PROCESS_QUERY_INFORMATION, SuspendThread,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 // The two rights `AssignProcessToJobObject` requires of its target, needed only by
@@ -120,6 +132,8 @@ pub(crate) struct Job {
     /// few instructions wide and the orphan is inert (suspended), but it is not
     /// covered by the "kernel kills the tree even on abrupt parent death" headline.
     handle: HANDLE,
+    /// Windows clears these masks when we update the extended limits.
+    processor_masks: Vec<GROUP_AFFINITY>,
     /// Serializes ordinary and ConPTY create-suspended → assign → resume
     /// sequences against the `suspend`/`resume` member-thread walks. Without it,
     /// a walk landing between assign and launch's resume nests the new child's
@@ -149,12 +163,122 @@ pub(crate) struct Job {
     /// pid is never a live job member and `signal_all`'s own guard already skips
     /// it at signal time.
     ctrl_break_leaders: std::sync::Mutex<Vec<u32>>,
+    #[cfg(feature = "limits")]
+    limit_messages: Option<LimitMessages>,
 }
 
 // The handle is owned solely by this struct and every Win32 job API used here is
 // thread-safe, so the raw pointer is sound to send/share across threads.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
+
+/// The worker drains the completion port even when nobody reads the report.
+/// Only two flags survive each notification. The worker never holds a job handle.
+#[cfg(feature = "limits")]
+struct LimitMessages {
+    port: std::sync::Arc<std::os::windows::io::OwnedHandle>,
+    observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(feature = "limits")]
+impl LimitMessages {
+    const MEMORY: u8 = 1;
+    const PROCESSES: u8 = 2;
+    const STOP: usize = 1;
+
+    fn for_job(job: HANDLE) -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::sync::{Arc, atomic::AtomicU8};
+        use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+        // SAFETY: INVALID_HANDLE_VALUE creates a new completion port.
+        let raw =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call returned a new handle for this function to close.
+        let port = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let observed = Arc::new(AtomicU8::new(0));
+        set_information_job_object(
+            job,
+            JobObjectAssociateCompletionPortInformation,
+            &JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: std::ptr::null_mut(),
+                CompletionPort: raw,
+            },
+            "limit-messages",
+        )?;
+        let receiver = Arc::clone(&port);
+        let flags = Arc::downgrade(&observed);
+        std::thread::Builder::new()
+            .name("processkit-limits".into())
+            .spawn(move || {
+                // Recheck the weak reference if posting the stop packet fails.
+                const SHUTDOWN_CHECK_MS: u32 = 1000;
+                while flags.strong_count() != 0 {
+                    let (mut msg, mut key, mut data) = (0, 0, std::ptr::null_mut());
+                    // SAFETY: receiver keeps the port open. Job data is an opaque value.
+                    let ok = unsafe {
+                        GetQueuedCompletionStatus(
+                            receiver.as_raw_handle(),
+                            &mut msg,
+                            &mut key,
+                            &mut data,
+                            SHUTDOWN_CHECK_MS,
+                        )
+                    };
+                    if ok == 0 {
+                        if io::Error::last_os_error().raw_os_error()
+                            == Some(windows_sys::Win32::Foundation::WAIT_TIMEOUT as i32)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if key == Self::STOP {
+                        break;
+                    }
+                    let bit = match msg {
+                        JOB_OBJECT_MSG_JOB_MEMORY_LIMIT => Self::MEMORY,
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT => Self::PROCESSES,
+                        _ => continue,
+                    };
+                    if let Some(state) = flags.upgrade() {
+                        state.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            })?;
+        Ok(Self { port, observed })
+    }
+
+    fn post(&self, key: usize, message: u32) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
+        let port = self.port.as_raw_handle();
+        // SAFETY: the port is live and the packet carries no pointer.
+        if unsafe { PostQueuedCompletionStatus(port, message, key, std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn received(&self, kind: LimitKind) -> bool {
+        let flag = match kind {
+            LimitKind::Memory => Self::MEMORY,
+            LimitKind::Processes => Self::PROCESSES,
+            LimitKind::Cpu => return false,
+        };
+        self.observed.load(std::sync::atomic::Ordering::Acquire) & flag != 0
+    }
+}
+
+#[cfg(feature = "limits")]
+impl Drop for LimitMessages {
+    fn drop(&mut self) {
+        // Wake the worker now. Its weak reference also covers a failed post.
+        let _ = self.post(Self::STOP, 0);
+    }
+}
 
 /// The fault-injection axis label of the extended-limit info class — the flags +
 /// memory/process caps written by `Job::new`, `update_limits` and `Drop`.
@@ -448,12 +572,12 @@ impl Drop for InjectedProcessSnapshotError {
 /// [`CPU_RATE_AXIS`]) solely so a `cfg(test)` rule can address one of them;
 /// production ignores it.
 ///
-/// Funnelling all five call sites through here is also what makes "the second axis
+/// Funnelling all call sites through here is also what makes "the second axis
 /// fails after the first one really applied" a deterministic unit test rather than a
 /// hand-built host — see the `sys::fault_injection` module (test builds only, hence
 /// the bare reference — an intra-doc link to a `cfg(test)` item breaks the rustdoc
 /// build) for why the seam has this shape.
-fn set_information_job_object<T>(
+fn set_information_job_object<T: ?Sized>(
     handle: HANDLE,
     class: JOBOBJECTINFOCLASS,
     info: &T,
@@ -478,7 +602,7 @@ fn set_information_job_object<T>(
             handle,
             class,
             std::ptr::from_ref(info).cast(),
-            std::mem::size_of::<T>() as u32,
+            std::mem::size_of_val(info) as u32,
         )
     };
     if ok == 0 {
@@ -488,7 +612,75 @@ fn set_information_job_object<T>(
     }
 }
 
+/// An enclosing job can override a successful affinity request.
+fn apply_process_affinity(process: HANDLE, mask: usize) -> io::Result<()> {
+    // SAFETY: the caller holds `process` open with query and set rights.
+    if unsafe { SetProcessAffinityMask(process, mask) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut applied = 0usize;
+    let mut system = 0usize;
+    // SAFETY: the out pointers are live, and the handle is as above.
+    if unsafe { GetProcessAffinityMask(process, &mut applied, &mut system) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    verify_affinity(mask, applied)
+}
+
+fn verify_affinity(mask: usize, applied: usize) -> io::Result<()> {
+    if applied != mask {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("requested affinity {mask:#x}, effective affinity {applied:#x}"),
+        ));
+    }
+    Ok(())
+}
+
 impl Job {
+    #[cfg(feature = "limits")]
+    pub(crate) fn collect_limit_messages(&mut self) -> io::Result<()> {
+        self.limit_messages = Some(LimitMessages::for_job(self.handle)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "limits")]
+    pub(crate) fn received_limit_message(&self, kind: LimitKind) -> bool {
+        self.limit_messages
+            .as_ref()
+            .is_some_and(|messages| messages.received(kind))
+    }
+
+    pub(crate) fn place_on_processors(&mut self, processors: &[(u16, usize)]) -> io::Result<()> {
+        let mut groups = std::collections::HashSet::new();
+        for &(group, mask) in processors {
+            if mask == 0 || !groups.insert(group) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "each processor group needs one nonzero mask",
+                ));
+            }
+            self.processor_masks.push(GROUP_AFFINITY {
+                Group: group,
+                Mask: mask,
+                Reserved: [0; 3],
+            });
+        }
+        self.apply_processor_masks()
+    }
+
+    fn apply_processor_masks(&self) -> io::Result<()> {
+        if self.processor_masks.is_empty() {
+            return Ok(());
+        }
+        set_information_job_object(
+            self.handle,
+            JobObjectGroupInformationEx,
+            self.processor_masks.as_slice(),
+            "processors",
+        )
+    }
+
     pub(crate) fn new(#[cfg(feature = "limits")] limits: &ResourceLimits) -> io::Result<Self> {
         // SAFETY: null name/attributes request an unnamed job with defaults.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -497,9 +689,12 @@ impl Job {
         }
         let job = Job {
             handle,
+            processor_masks: Vec::new(),
             suspend_lock: std::sync::Mutex::new(()),
             skip_drop_kill: super::SkipDropKill::new(),
             ctrl_break_leaders: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "limits")]
+            limit_messages: None,
         };
 
         // Kill every process in the job once the last handle closes — i.e. when
@@ -537,17 +732,9 @@ impl Job {
         #[cfg(not(feature = "limits"))]
         extended_result?;
 
-        // CPU quota is a separate info class. The hard cap is expressed in 1/100 of
-        // a percent of *total* system CPU (1..=10000), so convert our per-core
-        // fraction using the host's processor count.
         #[cfg(feature = "limits")]
         if let Some(cores) = limits.cpu_quota {
-            let cpus = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-            let rate = cpu_hard_cap_rate(cores, cpus);
-            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
-            cpu.ControlFlags =
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-            cpu.Anonymous.CpuRate = rate;
+            let cpu = cpu_rate_control(cores)?;
             // `job` drops (closing the handle) on the error path.
             if let Err(source) = set_information_job_object(
                 job.handle,
@@ -582,6 +769,14 @@ impl Job {
     /// than leaving a stale one in place.
     #[cfg(feature = "limits")]
     pub(crate) fn update_limits(&self, limits: &ResourceLimits) -> io::Result<()> {
+        // Resolve the CPU rate before changing any limits. A zeroed control
+        // structure clears a previous cap when the new limits omit it.
+        let cpu = limits
+            .cpu_quota
+            .map(cpu_rate_control)
+            .transpose()?
+            .unwrap_or_default();
+
         // Rebuild the extended-limit struct from scratch, exactly as `new` does:
         // kill-on-close is always present, and only the requested (Some) caps set
         // their flags — a None axis is left with its flag clear, i.e. unbounded.
@@ -611,19 +806,7 @@ impl Job {
             });
         }
 
-        // CPU quota is a separate info class. Written unconditionally so a removed
-        // cap is actually cleared: `ControlFlags = 0` disables CPU rate control,
-        // while `Some(cores)` re-enables the hard cap at the converted rate — the
-        // same conversion `new` uses.
-        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
-        if let Some(cores) = limits.cpu_quota {
-            let cpus = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-            cpu.ControlFlags =
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-            cpu.Anonymous.CpuRate = cpu_hard_cap_rate(cores, cpus);
-        }
-        // A zeroed struct (ControlFlags = 0) is the documented way to disable rate
-        // control.
+        self.apply_processor_masks()?;
         if let Err(err) = set_information_job_object(
             self.handle,
             JobObjectCpuRateControlInformation,
@@ -722,12 +905,10 @@ impl Job {
             // The reaper kills the still-suspended child as `guard` drops.
             return Err(io::Error::last_os_error());
         }
-        if let Some(mask) = opts.cpu_affinity
-            && unsafe { SetProcessAffinityMask(handle as HANDLE, mask) } == 0
-        {
+        if let Some(mask) = opts.cpu_affinity {
             // Still suspended and owned by `guard`; a rejected mask cannot leak
             // or briefly run with the inherited affinity.
-            return Err(io::Error::last_os_error());
+            apply_process_affinity(handle as HANDLE, mask)?;
         }
         // Contained — release the primary thread. A failure here would strand a
         // suspended-but-contained process; the reaper kills it as `guard` drops.
@@ -771,10 +952,8 @@ impl Job {
         if unsafe { AssignProcessToJobObject(self.handle, process) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if let Some(mask) = opts.cpu_affinity
-            && unsafe { SetProcessAffinityMask(process, mask) } == 0
-        {
-            return Err(io::Error::last_os_error());
+        if let Some(mask) = opts.cpu_affinity {
+            apply_process_affinity(process, mask)?;
         }
         resume_thread_handle(primary_thread)?;
 
@@ -1079,27 +1258,16 @@ impl Job {
 
     /// Suspend or resume every thread of every process currently in the job.
     ///
-    /// Best-effort, not atomic: the member list and the thread snapshot are
-    /// taken once, so threads or processes created mid-walk are missed, and
+    /// The walk can miss threads or processes created after it starts, and
     /// `SuspendThread`/`ResumeThread` maintain per-thread suspend *counts*
     /// (nested suspends need matching resumes). A thread that exits mid-walk is
     /// vacuously handled (not a failure); a genuine `SuspendThread`/
     /// `ResumeThread` failure on a still-open thread does not abort the walk and
     /// is reported after every member has been attempted.
     ///
-    /// Recycle-safe (C13): the member list is captured before the thread
-    /// snapshot, so a member could exit and its pid be reused by a foreign
-    /// process in that gap. `suspend_or_resume_thread` re-verifies, per thread,
-    /// that the live owner is *still a member of this job* (`IsProcessInJob`)
-    /// before touching it, so a recycled pid can never divert a suspend/resume
-    /// onto an unrelated process.
-    ///
-    /// Deliberately still the system-wide ToolHelp snapshot, unlike the launch
-    /// path's resume (see [`resume_process_threads`], T-244): this walk covers
-    /// **every member** of the job, so one snapshot is amortised over all of them
-    /// rather than paid per child — and the recycle guards above are built around
-    /// the tid list it yields. It is also an explicit, opt-in group operation, not
-    /// part of the fixed per-run start cost the launch path optimises.
+    /// Guard against pid reuse (C13) by checking job membership on the same
+    /// process handle used to enumerate threads. The ToolHelp fallback checks
+    /// each thread's process and job membership from the snapshot.
     #[cfg(feature = "process-control")]
     fn for_each_member_thread(&self, suspend: bool) -> io::Result<()> {
         // Mutually exclusive with `spawn`'s assign → resume window (see the
@@ -1115,13 +1283,24 @@ impl Job {
             return Err(io::Error::from_raw_os_error(code));
         }
 
-        let members: std::collections::HashSet<u32> =
-            job_member_pids(self.handle)?.into_iter().collect();
+        let members = job_member_pids(self.handle)?;
         if members.is_empty() {
             // An empty job is trivially suspended/resumed.
             return Ok(());
         }
 
+        if let Some(next) = nt_get_next_thread() {
+            // Retrying a partial walk via ToolHelp would change suspend counts twice.
+            let mut last_error = None;
+            for pid in members {
+                if let Err(err) = walk_member_process(next, pid, self.handle, suspend) {
+                    last_error = Some(err);
+                }
+            }
+            return last_error.map_or(Ok(()), Err);
+        }
+
+        let members = members.into_iter().collect();
         let snapshot = ToolhelpThreadSnapshot::open()?;
         walk_member_threads(snapshot, &members, |entry| {
             suspend_or_resume_thread(
@@ -1254,11 +1433,8 @@ impl Job {
     ///   (or not) by its own error handling — after the fact indistinguishable from
     ///   any other allocation failure. The OS reports it only as a live
     ///   `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` message on an IO completion port
-    ///   associated with the job: a *push* notification that must be drained while
-    ///   the tree runs, i.e. a completion port plus a drain thread on every group
-    ///   for its whole life — new machinery on the containment object purely for
-    ///   reporting, and a lifecycle change to the very object whose teardown
-    ///   guarantee must not move. Deliberately not taken. (`PeakJobMemoryUsed` is
+    ///   associated with the job. Windows also forwards messages from nested jobs,
+    ///   so the optional collector reports them separately. (`PeakJobMemoryUsed` is
     ///   **not** a substitute: a high-water mark landing at or near the cap is an
     ///   inference about a boundary, not a record that the cap fired — exactly the
     ///   guess this report refuses to make. It is already exposed, as a
@@ -1777,7 +1953,20 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
     let Some(next_thread) = nt_get_next_thread() else {
         return false;
     };
-    let mut resumed = 0u32;
+    let mut resumed = false;
+    walk_process_threads(next_thread, process, THREAD_SUSPEND_RESUME, |thread| {
+        resumed |= resume_thread_handle(thread).is_ok();
+    });
+    resumed
+}
+
+/// Visit each thread while its handle is live and return the final NTSTATUS.
+fn walk_process_threads(
+    next_thread: NtGetNextThread,
+    process: HANDLE,
+    access: u32,
+    mut visit: impl FnMut(HANDLE),
+) -> i32 {
     // The enumeration cursor: `null` asks for the first thread, and each later
     // call passes the handle the previous one returned. Every returned handle is
     // ours to close, which happens on the following iteration — after it has
@@ -1785,12 +1974,9 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
     let mut cursor: HANDLE = std::ptr::null_mut();
     loop {
         let mut thread: HANDLE = std::ptr::null_mut();
-        // SAFETY: `process` is the live child's handle (created by
-        // `CreateProcess`, so it carries PROCESS_QUERY_INFORMATION), `cursor` is
-        // either null or a handle this loop obtained from the same call, and
-        // `thread` is an owned out-param.
-        let status =
-            unsafe { next_thread(process, cursor, THREAD_SUSPEND_RESUME, 0, 0, &mut thread) };
+        // SAFETY: the process handle has query access. The cursor is null or
+        // the previous thread handle, and the output pointer is writable.
+        let status = unsafe { next_thread(process, cursor, access, 0, 0, &mut thread) };
         if !cursor.is_null() {
             // SAFETY: obtained from a previous NtGetNextThread call; closed once.
             // Every path below either overwrites `cursor` with the freshly
@@ -1798,18 +1984,48 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
             // passed to a second call.
             unsafe { CloseHandle(cursor) };
         }
-        // Any non-success NTSTATUS ends the walk: STATUS_NO_MORE_ENTRIES is the
-        // normal terminator, and every other failure is handled by the caller's
-        // fallback (or, once a thread has been resumed, is simply the end).
         if status < 0 || thread.is_null() {
-            break;
+            return status;
         }
-        if resume_thread_handle(thread).is_ok() {
-            resumed += 1;
-        }
+        visit(thread);
         cursor = thread;
     }
-    resumed > 0
+}
+
+#[cfg(feature = "process-control")]
+fn walk_member_process(
+    next: NtGetNextThread,
+    pid: u32,
+    job: HANDLE,
+    suspend: bool,
+) -> io::Result<()> {
+    let process = match QueryProcessHandle::open_with_access(pid, PROCESS_QUERY_INFORMATION) {
+        Ok(process) => process,
+        // The member exited between listing the job and opening its handle.
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !process.is_in_job(job)? {
+        return Ok(());
+    }
+
+    let mut last_error = None;
+    let status = walk_process_threads(
+        next,
+        process.as_raw(),
+        THREAD_SUSPEND_RESUME | THREAD_SYNCHRONIZE,
+        |thread| {
+            if let Err(err) = suspend_or_resume_handle(thread, suspend) {
+                last_error = Some(err);
+            }
+        },
+    );
+    if status != STATUS_NO_MORE_ENTRIES {
+        return Err(io::Error::other(format!(
+            "NtGetNextThread failed for process {pid} with NTSTATUS {status:#x}"
+        )));
+    }
+    last_error.map_or(Ok(()), Err)
 }
 
 /// The documented fallback: find the child's threads in a system-wide
@@ -1895,7 +2111,7 @@ fn suspend_or_resume_thread(
     // SAFETY: opens the thread by id; returns null on failure (e.g. exited).
     let thread = unsafe {
         OpenThread(
-            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
             0,
             tid,
         )
@@ -1937,11 +2153,18 @@ fn suspend_or_resume_thread(
     // thread. Fail-safe: any failure to open the process or query membership is
     // treated as "not our member", so an uncertain result never suspends/resumes
     // a foreign thread.
-    if !process_is_in_job(owner, job) {
-        // SAFETY: handle came from OpenThread; closed exactly once.
-        unsafe { CloseHandle(thread) };
-        return Ok(());
-    }
+    let result = if process_is_in_job(owner, job) {
+        suspend_or_resume_handle(thread, suspend)
+    } else {
+        Ok(())
+    };
+    // SAFETY: handle came from OpenThread and is closed once.
+    unsafe { CloseHandle(thread) };
+    result
+}
+
+#[cfg(feature = "process-control")]
+fn suspend_or_resume_handle(thread: HANDLE, suspend: bool) -> io::Result<()> {
     // SAFETY: valid thread handle; both calls signal failure with `u32::MAX`.
     let prev = unsafe {
         if suspend {
@@ -1950,15 +2173,18 @@ fn suspend_or_resume_thread(
             ResumeThread(thread)
         }
     };
-    // Capture the failure BEFORE `CloseHandle`, which can overwrite the
-    // thread-local last-error.
-    let err = (prev == u32::MAX).then(io::Error::last_os_error);
-    // SAFETY: handle came from OpenThread; closed exactly once.
-    unsafe { CloseHandle(thread) };
-    match err {
-        Some(err) => Err(err),
-        None => Ok(()),
+    if prev != u32::MAX {
+        return Ok(());
     }
+    let err = io::Error::last_os_error();
+    // A thread can exit after enumeration. Only its signaled handle proves exit.
+    if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        // SAFETY: both walks request SYNCHRONIZE and keep the handle open.
+        && unsafe { WaitForSingleObject(thread, 0) } == WAIT_OBJECT_0
+    {
+        return Ok(());
+    }
+    Err(err)
 }
 
 /// Whether the process named by `pid` is currently a member of `job` — the
@@ -1975,16 +2201,9 @@ fn suspend_or_resume_thread(
 /// The query handle is owned by an RAII wrapper so every early return and every
 /// successful query closes the process reference exactly once.
 fn process_is_in_job(pid: u32, job: HANDLE) -> bool {
-    // Least-privilege: `IsProcessInJob` only needs query access.
-    let Ok(handle) = QueryProcessHandle::open(pid) else {
-        return false;
-    };
-    let mut in_job: i32 = 0;
-    // SAFETY: `handle` is a valid process handle from OpenProcess just above,
-    // `job` is our live job handle, and `in_job` is an owned out-param. Returns 0
-    // on failure, leaving `in_job` untouched (still 0 → treated as not-a-member).
-    let ok = unsafe { IsProcessInJob(handle.as_raw(), job, &mut in_job) };
-    ok != 0 && in_job != 0
+    QueryProcessHandle::open(pid)
+        .and_then(|process| process.is_in_job(job))
+        .unwrap_or(false)
 }
 
 /// Enumerate the pids currently assigned to the job.
@@ -2080,15 +2299,28 @@ fn collect_process_metadata<C: ProcessSnapshotCursor>(
     Ok(map)
 }
 
-/// An owned `PROCESS_QUERY_LIMITED_INFORMATION` handle opened by process id.
+/// A process query handle opened by process id.
 /// Keeping this ownership in one RAII type closes the handle on every return
 /// path of the identity, metrics, and process-control readers.
 struct QueryProcessHandle(HANDLE);
 
 impl QueryProcessHandle {
+    fn is_in_job(&self, job: HANDLE) -> io::Result<bool> {
+        let mut in_job = 0;
+        // SAFETY: both handles are live and the output is writable.
+        if unsafe { IsProcessInJob(self.as_raw(), job, &mut in_job) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(in_job != 0)
+    }
+
     fn open(pid: u32) -> io::Result<Self> {
-        // SAFETY: limited-information access; returns null on failure (e.g. gone).
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        Self::open_with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+    }
+
+    fn open_with_access(pid: u32, access: u32) -> io::Result<Self> {
+        // SAFETY: OpenProcess takes scalar arguments and returns null on failure.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
         if handle.is_null() {
             Err(io::Error::last_os_error())
         } else {
@@ -2210,6 +2442,26 @@ fn filetime_nanos(ft: FILETIME) -> u64 {
     filetime_units(ft).saturating_mul(100)
 }
 
+/// Job rates use total CPU capacity. `available_parallelism` can report only
+/// one processor group, making the hard cap too high on multi-group hosts.
+#[cfg(feature = "limits")]
+fn cpu_rate_control(cores: f64) -> io::Result<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION> {
+    // SAFETY: ALL_PROCESSOR_GROUPS requests the system-wide active processor count.
+    let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    if cpus == 0 {
+        return Err(limit_application_error(
+            LimitKind::Cpu,
+            io::Error::last_os_error(),
+        ));
+    }
+    let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        ..Default::default()
+    };
+    cpu.Anonymous.CpuRate = cpu_hard_cap_rate(cores, f64::from(cpus));
+    Ok(cpu)
+}
+
 /// Convert a per-core CPU quota into a Job Object hard-cap `CpuRate`: 1/100 of a
 /// percent of *total* system CPU, in `1..=10000`. `cores` is a fraction of one core
 /// (`0.5` = half a core); `cpus` is the host processor count. A quota meeting or
@@ -2326,6 +2578,17 @@ mod thread_tests {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    #[test]
+    fn a_thread_that_exited_after_enumeration_is_harmless() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+
+        let thread = std::thread::spawn(|| {});
+        let handle = thread.as_handle().try_clone_to_owned().unwrap();
+        thread.join().unwrap();
+        super::suspend_or_resume_handle(handle.as_raw_handle(), true).unwrap();
+        super::suspend_or_resume_handle(handle.as_raw_handle(), false).unwrap();
+    }
 
     /// A stale/invalid tid — a thread that exited between the system-wide
     /// snapshot and the `OpenThread` — fails `ERROR_INVALID_PARAMETER` and is
@@ -2645,6 +2908,15 @@ mod thread_resume_tests {
 
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    #[test]
+    fn affinity_must_match_the_requested_mask() {
+        super::verify_affinity(3, 3).unwrap();
+        for effective in [0, 1, 7] {
+            let error = super::verify_affinity(3, effective).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
 
     /// The exit code the fixture child reports once it is actually resumed. A
     /// still-suspended child never exits at all, so observing this code is proof
@@ -3227,6 +3499,133 @@ mod thread_walk_error_tests {
 #[cfg(all(test, feature = "limits"))]
 mod tests {
     use super::cpu_hard_cap_rate;
+
+    #[test]
+    fn limit_messages_track_memory_and_process_events_separately() {
+        use super::LimitKind;
+        let limits = super::ResourceLimits {
+            max_processes: Some(10),
+            ..Default::default()
+        };
+        let mut job = super::Job::new(&limits).unwrap();
+        assert!(job.limit_messages.is_none());
+        job.collect_limit_messages().unwrap();
+        let state = job.limit_messages.as_ref().unwrap();
+        assert!(!job.received_limit_message(LimitKind::Memory));
+        let post = |message, kind| {
+            state.post(0, message).unwrap();
+            let deadline =
+                std::time::Instant::now() + crate::ProcessGroupOptions::default().shutdown_timeout;
+            while !job.received_limit_message(kind) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missing {kind:?} message"
+                );
+                std::thread::yield_now();
+            }
+        };
+        post(super::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, LimitKind::Memory);
+        assert!(!job.received_limit_message(LimitKind::Processes));
+        post(
+            super::JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
+            LimitKind::Processes,
+        );
+        assert!(job.received_limit_message(LimitKind::Memory));
+        assert!(!job.received_limit_message(LimitKind::Cpu));
+        // The message could come from a nested job with a lower cap.
+        let mut capped = super::CappedAxes::default();
+        capped.record(&limits);
+        assert_eq!(
+            job.limit_evidence(capped).processes(),
+            super::LimitVerdict::Unknown
+        );
+    }
+
+    #[test]
+    fn processor_masks_survive_limit_updates() {
+        // SAFETY: the query returns the active group count directly.
+        let groups =
+            unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() };
+        assert!(groups > 0);
+        let requested: Vec<_> = (0..groups).map(|group| (group, 1)).collect();
+        let limits = super::ResourceLimits::default();
+        let mut job = super::Job::new(&limits).unwrap();
+        job.place_on_processors(&requested).unwrap();
+        let check_masks = || {
+            let mut actual = vec![super::GROUP_AFFINITY::default(); groups.into()];
+            let capacity = std::mem::size_of_val(actual.as_slice()) as u32;
+            let mut bytes = 0;
+            // SAFETY: the live job writes at most one record per active group.
+            let ok = unsafe {
+                super::QueryInformationJobObject(
+                    job.handle,
+                    super::JobObjectGroupInformationEx,
+                    actual.as_mut_ptr().cast(),
+                    capacity,
+                    &mut bytes,
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(bytes, capacity);
+            let mut pairs: Vec<_> = actual.iter().map(|a| (a.Group, a.Mask)).collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, requested);
+        };
+        check_masks();
+        job.update_limits(&limits).unwrap();
+        check_masks();
+    }
+
+    // Read back the rate from an empty job so scheduler load cannot affect the test.
+    #[test]
+    fn cpu_quota_counts_all_processor_groups_on_create_and_update() {
+        use windows_sys::Win32::System::Threading::{
+            GetActiveProcessorCount, GetActiveProcessorGroupCount,
+        };
+
+        // SAFETY: the group indices come from the system's active group count.
+        let processors: u32 = unsafe {
+            (0..GetActiveProcessorGroupCount())
+                .map(|group| GetActiveProcessorCount(group))
+                .sum()
+        };
+        assert!(processors > 0);
+
+        let mut limits = super::ResourceLimits {
+            cpu_quota: Some(1.0),
+            ..Default::default()
+        };
+        let job = super::Job::new(&limits).expect("create a CPU-capped job");
+        let rate = || {
+            let mut info = super::JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            // SAFETY: the job is live and the output buffer matches the information class.
+            let ok = unsafe {
+                super::QueryInformationJobObject(
+                    job.handle,
+                    super::JobObjectCpuRateControlInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(
+                info.ControlFlags,
+                super::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | super::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+            );
+            // SAFETY: hard-cap mode selects the CpuRate member of the union.
+            unsafe { info.Anonymous.CpuRate }
+        };
+        let initial = rate();
+        limits.cpu_quota = Some(0.5);
+        job.update_limits(&limits).expect("update the CPU quota");
+        let cpus = f64::from(processors);
+        assert_eq!(
+            (initial, rate()),
+            (cpu_hard_cap_rate(1.0, cpus), cpu_hard_cap_rate(0.5, cpus))
+        );
+    }
 
     #[test]
     fn cpu_rate_maps_per_core_fraction_to_total_system_percent() {

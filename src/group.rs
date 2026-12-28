@@ -22,7 +22,7 @@ use crate::signal::Signal;
 use crate::soft_stop::SoftStopScope;
 #[cfg(feature = "stats")]
 use crate::stats::ProcessGroupStats;
-use crate::sys::Job;
+use crate::sys::{Job, SpawnOptions};
 
 /// Tuning for a [`ProcessGroup`] — graceful-shutdown timing and (with the
 /// `limits` feature) resource limits.
@@ -50,6 +50,11 @@ pub struct ProcessGroupOptions {
     /// Whole-tree resource caps applied at creation. Default: no limits.
     #[cfg(feature = "limits")]
     pub limits: ResourceLimits,
+    /// Collect Windows job limit messages. Disabled by default.
+    #[cfg(feature = "limits")]
+    pub windows_limit_messages: bool,
+    /// Windows processor group masks. An empty list leaves placement unchanged.
+    pub windows_processors: Vec<(u16, usize)>,
 }
 
 impl Default for ProcessGroupOptions {
@@ -57,13 +62,28 @@ impl Default for ProcessGroupOptions {
         Self {
             shutdown_timeout: Duration::from_secs(2),
             escalate_to_kill: true,
+            windows_processors: Vec::new(),
             #[cfg(feature = "limits")]
             limits: ResourceLimits::default(),
+            #[cfg(feature = "limits")]
+            windows_limit_messages: false,
         }
     }
 }
 
 impl ProcessGroupOptions {
+    /// Set CPU affinity for the Windows job using `(group, mask)` pairs.
+    /// On Windows, [`ProcessGroup::with_options`] rejects zero masks and
+    /// duplicate group numbers. Other platforms ignore this option.
+    #[must_use]
+    pub fn windows_processors(
+        mut self,
+        processors: impl IntoIterator<Item = (u16, usize)>,
+    ) -> Self {
+        self.windows_processors = processors.into_iter().collect();
+        self
+    }
+
     /// How long to wait after `SIGTERM` before escalating to `SIGKILL` (Unix;
     /// default 2 seconds). See [`shutdown`](ProcessGroup::shutdown).
     #[must_use]
@@ -83,6 +103,15 @@ impl ProcessGroupOptions {
 
 #[cfg(feature = "limits")]
 impl ProcessGroupOptions {
+    /// Collect memory and process limit notifications for this job and its
+    /// nested jobs. This starts one worker per enabled Windows group.
+    /// Other platforms ignore this option.
+    #[must_use]
+    pub fn windows_limit_messages(mut self, enabled: bool) -> Self {
+        self.windows_limit_messages = enabled;
+        self
+    }
+
     /// Cap the tree's total memory at `bytes`. See [`ResourceLimits`] for platform
     /// support.
     #[must_use]
@@ -163,7 +192,7 @@ impl ProcessGroup {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorReason::Io`] if the OS rejects creating the group's containment primitive.
+    /// [`crate::ErrorReason::Io`] if group creation or Windows job configuration fails.
     #[cfg_attr(
         feature = "limits",
         doc = "",
@@ -211,6 +240,8 @@ impl ProcessGroup {
         };
         #[cfg(not(feature = "limits"))]
         let job = Job::new().map_err(Error::io)?;
+        #[cfg(windows)]
+        let job = job.configure_windows_job(&options).map_err(Error::io)?;
         // Record the axes this group starts out capped on, for the post-run
         // `limit_evidence` report. Only reached once creation SUCCEEDED, so a
         // rejected cap (`ErrorReason::ResourceLimit`) never leaves a phantom axis
@@ -265,23 +296,21 @@ impl ProcessGroup {
     /// is bad, permission is denied, and so on. (This raw path reports every
     /// launch failure as [`crate::ErrorReason::Spawn`]; the `Command`-driven run helpers, by
     /// contrast, translate a not-found program into [`crate::ErrorReason::NotFound`].)
-    pub fn spawn(&self, mut cmd: Command) -> Result<Child> {
-        self.spawn_with_options(&mut cmd, &crate::sys::SpawnOptions::default())
+    pub fn spawn(&self, cmd: Command) -> Result<Child> {
+        self.spawn_with_options(cmd, SpawnOptions::default())
     }
 
-    /// `spawn`, carrying the per-spawn knobs a raw `tokio::process::Command`
-    /// can't (extra Windows creation flags; the setsid/process-group
-    /// coordination). The `Command`-driven launch path.
-    pub(crate) fn spawn_with_options(
-        &self,
-        cmd: &mut Command,
-        opts: &crate::sys::SpawnOptions,
-    ) -> Result<Child> {
-        let child = self
-            .job
-            .spawn(cmd, opts)
-            .map_err(|source| Error::spawn(program_name(cmd), source))?;
-        Ok(child)
+    /// Spawn a raw Tokio command with options for this child only.
+    /// On Windows, [`SpawnOptions::create_no_window`] adds `CREATE_NO_WINDOW`
+    /// to the flags that keep the child suspended until it joins the job.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`spawn`](Self::spawn).
+    pub fn spawn_with_options(&self, mut cmd: Command, options: SpawnOptions) -> Result<Child> {
+        self.job
+            .spawn(&mut cmd, &options)
+            .map_err(|source| Error::spawn(program_name(&cmd), source))
     }
 
     /// `spawn_with_options` under a pseudo-terminal (the
@@ -1309,8 +1338,8 @@ impl ProcessGroup {
     /// A failed call leaves the group's *reflected* options describing the previous
     /// set — but that is this handle's bookkeeping, not a statement about the OS
     /// container. Neither backend applies the set atomically: Windows writes the
-    /// memory and process caps in one `SetInformationJobObject` call and the CPU cap
-    /// in a second, and the cgroup v2 backend writes `memory.max`, `pids.max` and
+    /// memory and process caps, restores any processor masks, then writes the CPU
+    /// cap. The cgroup v2 backend writes `memory.max`, `pids.max` and
     /// `cpu.max` in turn. A call that fails part-way can therefore leave the
     /// container carrying a **mix** of old and new caps — including an axis this
     /// request meant to *lift*, already lifted. Nothing is undone, and the error does
@@ -1353,6 +1382,26 @@ impl ProcessGroup {
         update_limits_with(capped, &mut options.limits, limits, |limits| {
             job.update_limits(limits)
         })
+    }
+
+    /// Has Windows reported a memory or process limit for this job or a nested job?
+    ///
+    /// Enable [`ProcessGroupOptions::windows_limit_messages`] before creating the
+    /// group. A received message stays recorded for the lifetime of the group.
+    /// Windows can delay or omit messages, so `false` only means none arrived.
+    /// This always returns `false` for CPU quotas, disabled collection and other
+    /// platforms. See [`limit_evidence`](Self::limit_evidence) for cap verdicts.
+    #[cfg(feature = "limits")]
+    pub fn received_windows_limit_message(&self, kind: LimitKind) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.received_limit_message(kind)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = kind;
+            false
+        }
     }
 
     /// Post-run evidence about this group's resource caps: **did a cap that was in
@@ -1412,10 +1461,9 @@ impl ProcessGroup {
     ///   "terminated for a limit violation" tally is measurably unmoved by a real
     ///   violation); its memory cap fails a commit rather than killing, and is
     ///   surfaced only as a live IO-completion-port notification; its CPU hard cap
-    ///   throttles with no counter at all. Reading any of those would require
-    ///   attaching a completion port and a drain thread to every group — new
-    ///   machinery on the containment object itself, for reporting alone — which
-    ///   this crate deliberately does not do. Inferring from `PeakJobMemoryUsed` or
+    ///   throttles with no counter at all. Windows forwards messages from nested
+    ///   jobs, so [`received_windows_limit_message`](Self::received_windows_limit_message)
+    ///   cannot identify which job hit a cap. Inferring from `PeakJobMemoryUsed` or
     ///   an exit code is refused as a guess. The containers guide records the full
     ///   reasoning.
     /// - **POSIX process group** (macOS, the other BSDs, and the Linux fallback with
@@ -1444,7 +1492,7 @@ impl ProcessGroup {
     /// teardown, kill-on-drop, or the order the container is removed in, whenever it
     /// is called. It also costs nothing on runs that asked for no caps: an axis that
     /// never carried one is answered without touching the OS at all, so a group
-    /// created without [`ResourceLimits`] performs no evidence I/O whatsoever.
+    /// created without [`ResourceLimits`] skips these reads.
     #[cfg(feature = "limits")]
     pub fn limit_evidence(&self) -> LimitEvidence {
         self.job.limit_evidence(self.capped)
