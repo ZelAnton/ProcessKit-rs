@@ -13,7 +13,10 @@ use tokio::process::{Child, Command};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
 #[cfg(feature = "process-control")]
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, ERROR_MORE_DATA};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, STATUS_NO_MORE_ENTRIES,
+    WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -74,7 +77,8 @@ use windows_sys::Win32::System::Threading::{
 };
 #[cfg(feature = "process-control")]
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessIdOfThread, SuspendThread, THREAD_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessIdOfThread, PROCESS_QUERY_INFORMATION, SuspendThread,
+    THREAD_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 // The two rights `AssignProcessToJobObject` requires of its target, needed only by
@@ -1124,27 +1128,16 @@ impl Job {
 
     /// Suspend or resume every thread of every process currently in the job.
     ///
-    /// Best-effort, not atomic: the member list and the thread snapshot are
-    /// taken once, so threads or processes created mid-walk are missed, and
+    /// The walk can miss threads or processes created after it starts, and
     /// `SuspendThread`/`ResumeThread` maintain per-thread suspend *counts*
     /// (nested suspends need matching resumes). A thread that exits mid-walk is
     /// vacuously handled (not a failure); a genuine `SuspendThread`/
     /// `ResumeThread` failure on a still-open thread does not abort the walk and
     /// is reported after every member has been attempted.
     ///
-    /// Recycle-safe (C13): the member list is captured before the thread
-    /// snapshot, so a member could exit and its pid be reused by a foreign
-    /// process in that gap. `suspend_or_resume_thread` re-verifies, per thread,
-    /// that the live owner is *still a member of this job* (`IsProcessInJob`)
-    /// before touching it, so a recycled pid can never divert a suspend/resume
-    /// onto an unrelated process.
-    ///
-    /// Deliberately still the system-wide ToolHelp snapshot, unlike the launch
-    /// path's resume (see [`resume_process_threads`], T-244): this walk covers
-    /// **every member** of the job, so one snapshot is amortised over all of them
-    /// rather than paid per child — and the recycle guards above are built around
-    /// the tid list it yields. It is also an explicit, opt-in group operation, not
-    /// part of the fixed per-run start cost the launch path optimises.
+    /// Guard against pid reuse (C13) by checking job membership on the same
+    /// process handle used to enumerate threads. The ToolHelp fallback checks
+    /// each thread's process and job membership from the snapshot.
     #[cfg(feature = "process-control")]
     fn for_each_member_thread(&self, suspend: bool) -> io::Result<()> {
         // Mutually exclusive with `spawn`'s assign → resume window (see the
@@ -1160,13 +1153,24 @@ impl Job {
             return Err(io::Error::from_raw_os_error(code));
         }
 
-        let members: std::collections::HashSet<u32> =
-            job_member_pids(self.handle)?.into_iter().collect();
+        let members = job_member_pids(self.handle)?;
         if members.is_empty() {
             // An empty job is trivially suspended/resumed.
             return Ok(());
         }
 
+        if let Some(next) = nt_get_next_thread() {
+            // Retrying a partial walk via ToolHelp would change suspend counts twice.
+            let mut last_error = None;
+            for pid in members {
+                if let Err(err) = walk_member_process(next, pid, self.handle, suspend) {
+                    last_error = Some(err);
+                }
+            }
+            return last_error.map_or(Ok(()), Err);
+        }
+
+        let members = members.into_iter().collect();
         let snapshot = ToolhelpThreadSnapshot::open()?;
         walk_member_threads(snapshot, &members, |entry| {
             suspend_or_resume_thread(
@@ -1822,7 +1826,20 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
     let Some(next_thread) = nt_get_next_thread() else {
         return false;
     };
-    let mut resumed = 0u32;
+    let mut resumed = false;
+    walk_process_threads(next_thread, process, THREAD_SUSPEND_RESUME, |thread| {
+        resumed |= resume_thread_handle(thread).is_ok();
+    });
+    resumed
+}
+
+/// Visit each thread while its handle is live and return the final NTSTATUS.
+fn walk_process_threads(
+    next_thread: NtGetNextThread,
+    process: HANDLE,
+    access: u32,
+    mut visit: impl FnMut(HANDLE),
+) -> i32 {
     // The enumeration cursor: `null` asks for the first thread, and each later
     // call passes the handle the previous one returned. Every returned handle is
     // ours to close, which happens on the following iteration — after it has
@@ -1830,12 +1847,9 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
     let mut cursor: HANDLE = std::ptr::null_mut();
     loop {
         let mut thread: HANDLE = std::ptr::null_mut();
-        // SAFETY: `process` is the live child's handle (created by
-        // `CreateProcess`, so it carries PROCESS_QUERY_INFORMATION), `cursor` is
-        // either null or a handle this loop obtained from the same call, and
-        // `thread` is an owned out-param.
-        let status =
-            unsafe { next_thread(process, cursor, THREAD_SUSPEND_RESUME, 0, 0, &mut thread) };
+        // SAFETY: the process handle has query access. The cursor is null or
+        // the previous thread handle, and the output pointer is writable.
+        let status = unsafe { next_thread(process, cursor, access, 0, 0, &mut thread) };
         if !cursor.is_null() {
             // SAFETY: obtained from a previous NtGetNextThread call; closed once.
             // Every path below either overwrites `cursor` with the freshly
@@ -1843,18 +1857,48 @@ fn resume_process_threads_direct(process: HANDLE) -> bool {
             // passed to a second call.
             unsafe { CloseHandle(cursor) };
         }
-        // Any non-success NTSTATUS ends the walk: STATUS_NO_MORE_ENTRIES is the
-        // normal terminator, and every other failure is handled by the caller's
-        // fallback (or, once a thread has been resumed, is simply the end).
         if status < 0 || thread.is_null() {
-            break;
+            return status;
         }
-        if resume_thread_handle(thread).is_ok() {
-            resumed += 1;
-        }
+        visit(thread);
         cursor = thread;
     }
-    resumed > 0
+}
+
+#[cfg(feature = "process-control")]
+fn walk_member_process(
+    next: NtGetNextThread,
+    pid: u32,
+    job: HANDLE,
+    suspend: bool,
+) -> io::Result<()> {
+    let process = match QueryProcessHandle::open_with_access(pid, PROCESS_QUERY_INFORMATION) {
+        Ok(process) => process,
+        // The member exited between listing the job and opening its handle.
+        Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !process.is_in_job(job)? {
+        return Ok(());
+    }
+
+    let mut last_error = None;
+    let status = walk_process_threads(
+        next,
+        process.as_raw(),
+        THREAD_SUSPEND_RESUME | THREAD_SYNCHRONIZE,
+        |thread| {
+            if let Err(err) = suspend_or_resume_handle(thread, suspend) {
+                last_error = Some(err);
+            }
+        },
+    );
+    if status != STATUS_NO_MORE_ENTRIES {
+        return Err(io::Error::other(format!(
+            "NtGetNextThread failed for process {pid} with NTSTATUS {status:#x}"
+        )));
+    }
+    last_error.map_or(Ok(()), Err)
 }
 
 /// The documented fallback: find the child's threads in a system-wide
@@ -1940,7 +1984,7 @@ fn suspend_or_resume_thread(
     // SAFETY: opens the thread by id; returns null on failure (e.g. exited).
     let thread = unsafe {
         OpenThread(
-            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+            THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE,
             0,
             tid,
         )
@@ -1982,11 +2026,18 @@ fn suspend_or_resume_thread(
     // thread. Fail-safe: any failure to open the process or query membership is
     // treated as "not our member", so an uncertain result never suspends/resumes
     // a foreign thread.
-    if !process_is_in_job(owner, job) {
-        // SAFETY: handle came from OpenThread; closed exactly once.
-        unsafe { CloseHandle(thread) };
-        return Ok(());
-    }
+    let result = if process_is_in_job(owner, job) {
+        suspend_or_resume_handle(thread, suspend)
+    } else {
+        Ok(())
+    };
+    // SAFETY: handle came from OpenThread and is closed once.
+    unsafe { CloseHandle(thread) };
+    result
+}
+
+#[cfg(feature = "process-control")]
+fn suspend_or_resume_handle(thread: HANDLE, suspend: bool) -> io::Result<()> {
     // SAFETY: valid thread handle; both calls signal failure with `u32::MAX`.
     let prev = unsafe {
         if suspend {
@@ -1995,15 +2046,18 @@ fn suspend_or_resume_thread(
             ResumeThread(thread)
         }
     };
-    // Capture the failure BEFORE `CloseHandle`, which can overwrite the
-    // thread-local last-error.
-    let err = (prev == u32::MAX).then(io::Error::last_os_error);
-    // SAFETY: handle came from OpenThread; closed exactly once.
-    unsafe { CloseHandle(thread) };
-    match err {
-        Some(err) => Err(err),
-        None => Ok(()),
+    if prev != u32::MAX {
+        return Ok(());
     }
+    let err = io::Error::last_os_error();
+    // A thread can exit after enumeration. Only its signaled handle proves exit.
+    if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+        // SAFETY: both walks request SYNCHRONIZE and keep the handle open.
+        && unsafe { WaitForSingleObject(thread, 0) } == WAIT_OBJECT_0
+    {
+        return Ok(());
+    }
+    Err(err)
 }
 
 /// Whether the process named by `pid` is currently a member of `job` — the
@@ -2020,16 +2074,9 @@ fn suspend_or_resume_thread(
 /// The query handle is owned by an RAII wrapper so every early return and every
 /// successful query closes the process reference exactly once.
 fn process_is_in_job(pid: u32, job: HANDLE) -> bool {
-    // Least-privilege: `IsProcessInJob` only needs query access.
-    let Ok(handle) = QueryProcessHandle::open(pid) else {
-        return false;
-    };
-    let mut in_job: i32 = 0;
-    // SAFETY: `handle` is a valid process handle from OpenProcess just above,
-    // `job` is our live job handle, and `in_job` is an owned out-param. Returns 0
-    // on failure, leaving `in_job` untouched (still 0 → treated as not-a-member).
-    let ok = unsafe { IsProcessInJob(handle.as_raw(), job, &mut in_job) };
-    ok != 0 && in_job != 0
+    QueryProcessHandle::open(pid)
+        .and_then(|process| process.is_in_job(job))
+        .unwrap_or(false)
 }
 
 /// Enumerate the pids currently assigned to the job.
@@ -2125,15 +2172,28 @@ fn collect_process_metadata<C: ProcessSnapshotCursor>(
     Ok(map)
 }
 
-/// An owned `PROCESS_QUERY_LIMITED_INFORMATION` handle opened by process id.
+/// A process query handle opened by process id.
 /// Keeping this ownership in one RAII type closes the handle on every return
 /// path of the identity, metrics, and process-control readers.
 struct QueryProcessHandle(HANDLE);
 
 impl QueryProcessHandle {
+    fn is_in_job(&self, job: HANDLE) -> io::Result<bool> {
+        let mut in_job = 0;
+        // SAFETY: both handles are live and the output is writable.
+        if unsafe { IsProcessInJob(self.as_raw(), job, &mut in_job) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(in_job != 0)
+    }
+
     fn open(pid: u32) -> io::Result<Self> {
-        // SAFETY: limited-information access; returns null on failure (e.g. gone).
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        Self::open_with_access(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+    }
+
+    fn open_with_access(pid: u32, access: u32) -> io::Result<Self> {
+        // SAFETY: OpenProcess takes scalar arguments and returns null on failure.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
         if handle.is_null() {
             Err(io::Error::last_os_error())
         } else {
@@ -2391,6 +2451,17 @@ mod thread_tests {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    #[test]
+    fn a_thread_that_exited_after_enumeration_is_harmless() {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+
+        let thread = std::thread::spawn(|| {});
+        let handle = thread.as_handle().try_clone_to_owned().unwrap();
+        thread.join().unwrap();
+        super::suspend_or_resume_handle(handle.as_raw_handle(), true).unwrap();
+        super::suspend_or_resume_handle(handle.as_raw_handle(), false).unwrap();
+    }
 
     /// A stale/invalid tid — a thread that exited between the system-wide
     /// snapshot and the `OpenThread` — fails `ERROR_INVALID_PARAMETER` and is

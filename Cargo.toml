@@ -304,8 +304,8 @@ windows-sys = { version = "0.61", features = [
   # suspended child's primary thread for ResumeThread — std/tokio expose only
   # the process handle, not the PROCESS_INFORMATION thread handle. Since T-244
   # this is the FALLBACK for the spawn path (the snapshot is system-wide and
-  # measured at ~81 ms on a 7761-thread host); it still backs the group-wide
-  # suspend/resume walks, which genuinely need every member's threads.
+  # measured at ~81 ms on a 7761-thread host). Group suspend and resume also
+  # fall back to this snapshot when NtGetNextThread is unavailable.
   "Win32_System_Diagnostics_ToolHelp",
   # GetModuleHandleW + GetProcAddress resolve `ntdll!NtGetNextThread` at runtime
   # — the per-process thread walk the spawn path uses instead of that

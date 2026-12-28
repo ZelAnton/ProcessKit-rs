@@ -500,7 +500,7 @@ Per-platform machinery — and its visible differences:
 | Linux cgroup | one `cgroup.freeze` write | Atomic over the subtree; freeze is **group state** |
 | Linux pgroup, macOS/other BSD | `SIGSTOP` / `SIGCONT` broadcast | Idempotent (level-triggered) |
 | FreeBSD reaper | `SIGSTOP` / `SIGCONT` through `PROC_REAP_KILL` | Idempotent; covers the **whole subtree**, a `setsid` escapee included; a refused delivery surfaces as an `Err` |
-| Windows | per-thread `SuspendThread` walk | **Counted**: N suspends need N resumes; best-effort against mid-walk thread churn |
+| Windows | `SuspendThread` / `ResumeThread` per member via `NtGetNextThread`, with a ToolHelp snapshot fallback | **Counted**: N suspends need N resumes. The walk can miss new threads. |
 
 Two caveats that bite in practice:
 
