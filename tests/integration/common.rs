@@ -80,12 +80,9 @@ pub(crate) fn sleeper() -> Command {
 /// A command that sleeps ~`secs` seconds then exits 0, per platform.
 pub(crate) fn sleep_secs(secs: u32) -> Command {
     if cfg!(windows) {
-        // ping waits ~1s between echoes, so n+1 echoes ≈ n seconds.
-        Command::new("ping").args([
-            "-n".to_string(),
-            (secs + 1).to_string(),
-            "127.0.0.1".to_string(),
-        ])
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("Start-Sleep -Seconds {secs}"))
     } else {
         Command::new("sleep").arg(secs.to_string())
     }
