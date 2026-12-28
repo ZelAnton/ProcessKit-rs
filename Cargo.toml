@@ -216,7 +216,8 @@ stats = ["windows-sys/Win32_System_ProcessStatus"]
 # `cpu_quota` builders on `ProcessGroupOptions`, and `Error::ResourceLimit`.
 # Implies `stats` as policy — resource read and write travel together toward the
 # possible `processkit-resource` split (see ideas/) — not as a code dependency.
-limits = ["stats"]
+# Windows job message identifiers for memory and process caps.
+limits = ["stats", "windows-sys/Win32_System_SystemServices"]
 # Tree control beyond contain+kill: `Signal` and
 # `ProcessGroup::{signal, suspend, resume, members, adopt, adopt_external}`. Gated
 # because it matches the layer a future `processkit-sys` split would carve out — assessed at

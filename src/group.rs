@@ -50,6 +50,9 @@ pub struct ProcessGroupOptions {
     /// Whole-tree resource caps applied at creation. Default: no limits.
     #[cfg(feature = "limits")]
     pub limits: ResourceLimits,
+    /// Collect Windows job limit messages. Disabled by default.
+    #[cfg(feature = "limits")]
+    pub windows_limit_messages: bool,
     /// Windows processor group masks. An empty list leaves placement unchanged.
     pub windows_processors: Vec<(u16, usize)>,
 }
@@ -62,6 +65,8 @@ impl Default for ProcessGroupOptions {
             windows_processors: Vec::new(),
             #[cfg(feature = "limits")]
             limits: ResourceLimits::default(),
+            #[cfg(feature = "limits")]
+            windows_limit_messages: false,
         }
     }
 }
@@ -98,6 +103,15 @@ impl ProcessGroupOptions {
 
 #[cfg(feature = "limits")]
 impl ProcessGroupOptions {
+    /// Collect memory and process limit notifications for this job and its
+    /// nested jobs. This starts one worker per enabled Windows group.
+    /// Other platforms ignore this option.
+    #[must_use]
+    pub fn windows_limit_messages(mut self, enabled: bool) -> Self {
+        self.windows_limit_messages = enabled;
+        self
+    }
+
     /// Cap the tree's total memory at `bytes`. See [`ResourceLimits`] for platform
     /// support.
     #[must_use]
@@ -178,7 +192,7 @@ impl ProcessGroup {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorReason::Io`] if group creation or Windows processor placement fails.
+    /// [`crate::ErrorReason::Io`] if group creation or Windows job configuration fails.
     #[cfg_attr(
         feature = "limits",
         doc = "",
@@ -227,9 +241,7 @@ impl ProcessGroup {
         #[cfg(not(feature = "limits"))]
         let job = Job::new().map_err(Error::io)?;
         #[cfg(windows)]
-        let job = job
-            .with_processors(&options.windows_processors)
-            .map_err(Error::io)?;
+        let job = job.configure_windows_job(&options).map_err(Error::io)?;
         // Record the axes this group starts out capped on, for the post-run
         // `limit_evidence` report. Only reached once creation SUCCEEDED, so a
         // rejected cap (`ErrorReason::ResourceLimit`) never leaves a phantom axis
@@ -1372,6 +1384,26 @@ impl ProcessGroup {
         })
     }
 
+    /// Has Windows reported a memory or process limit for this job or a nested job?
+    ///
+    /// Enable [`ProcessGroupOptions::windows_limit_messages`] before creating the
+    /// group. A received message stays recorded for the lifetime of the group.
+    /// Windows can delay or omit messages, so `false` only means none arrived.
+    /// This always returns `false` for CPU quotas, disabled collection and other
+    /// platforms. See [`limit_evidence`](Self::limit_evidence) for cap verdicts.
+    #[cfg(feature = "limits")]
+    pub fn received_windows_limit_message(&self, kind: LimitKind) -> bool {
+        #[cfg(windows)]
+        {
+            self.job.received_limit_message(kind)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = kind;
+            false
+        }
+    }
+
     /// Post-run evidence about this group's resource caps: **did a cap that was in
     /// force actually fire?** One [`LimitVerdict`](crate::LimitVerdict) per axis, read from the kernel /
     /// OS container this crate owns.
@@ -1429,10 +1461,9 @@ impl ProcessGroup {
     ///   "terminated for a limit violation" tally is measurably unmoved by a real
     ///   violation); its memory cap fails a commit rather than killing, and is
     ///   surfaced only as a live IO-completion-port notification; its CPU hard cap
-    ///   throttles with no counter at all. Reading any of those would require
-    ///   attaching a completion port and a drain thread to every group — new
-    ///   machinery on the containment object itself, for reporting alone — which
-    ///   this crate deliberately does not do. Inferring from `PeakJobMemoryUsed` or
+    ///   throttles with no counter at all. Windows forwards messages from nested
+    ///   jobs, so [`received_windows_limit_message`](Self::received_windows_limit_message)
+    ///   cannot identify which job hit a cap. Inferring from `PeakJobMemoryUsed` or
     ///   an exit code is refused as a guess. The containers guide records the full
     ///   reasoning.
     /// - **POSIX process group** (macOS, the other BSDs, and the Linux fallback with
@@ -1461,7 +1492,7 @@ impl ProcessGroup {
     /// teardown, kill-on-drop, or the order the container is removed in, whenever it
     /// is called. It also costs nothing on runs that asked for no caps: an axis that
     /// never carried one is answered without touching the OS at all, so a group
-    /// created without [`ResourceLimits`] performs no evidence I/O whatsoever.
+    /// created without [`ResourceLimits`] skips these reads.
     #[cfg(feature = "limits")]
     pub fn limit_evidence(&self) -> LimitEvidence {
         self.job.limit_evidence(self.capped)

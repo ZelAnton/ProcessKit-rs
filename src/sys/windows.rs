@@ -43,7 +43,8 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JobObjectCpuRateControlInformation,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JobObjectAssociateCompletionPortInformation, JobObjectCpuRateControlInformation,
 };
 use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
@@ -67,6 +68,10 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 #[cfg(feature = "stats")]
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+#[cfg(feature = "limits")]
+use windows_sys::Win32::System::SystemServices::{
+    JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+};
 #[cfg(any(feature = "stats", feature = "process-control"))]
 use windows_sys::Win32::System::Threading::GetProcessTimes;
 #[cfg(feature = "limits")]
@@ -158,12 +163,122 @@ pub(crate) struct Job {
     /// pid is never a live job member and `signal_all`'s own guard already skips
     /// it at signal time.
     ctrl_break_leaders: std::sync::Mutex<Vec<u32>>,
+    #[cfg(feature = "limits")]
+    limit_messages: Option<LimitMessages>,
 }
 
 // The handle is owned solely by this struct and every Win32 job API used here is
 // thread-safe, so the raw pointer is sound to send/share across threads.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
+
+/// The worker drains the completion port even when nobody reads the report.
+/// Only two flags survive each notification. The worker never holds a job handle.
+#[cfg(feature = "limits")]
+struct LimitMessages {
+    port: std::sync::Arc<std::os::windows::io::OwnedHandle>,
+    observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(feature = "limits")]
+impl LimitMessages {
+    const MEMORY: u8 = 1;
+    const PROCESSES: u8 = 2;
+    const STOP: usize = 1;
+
+    fn for_job(job: HANDLE) -> io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::sync::{Arc, atomic::AtomicU8};
+        use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+        // SAFETY: INVALID_HANDLE_VALUE creates a new completion port.
+        let raw =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call returned a new handle for this function to close.
+        let port = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
+        let observed = Arc::new(AtomicU8::new(0));
+        set_information_job_object(
+            job,
+            JobObjectAssociateCompletionPortInformation,
+            &JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: std::ptr::null_mut(),
+                CompletionPort: raw,
+            },
+            "limit-messages",
+        )?;
+        let receiver = Arc::clone(&port);
+        let flags = Arc::downgrade(&observed);
+        std::thread::Builder::new()
+            .name("processkit-limits".into())
+            .spawn(move || {
+                // Recheck the weak reference if posting the stop packet fails.
+                const SHUTDOWN_CHECK_MS: u32 = 1000;
+                while flags.strong_count() != 0 {
+                    let (mut msg, mut key, mut data) = (0, 0, std::ptr::null_mut());
+                    // SAFETY: receiver keeps the port open. Job data is an opaque value.
+                    let ok = unsafe {
+                        GetQueuedCompletionStatus(
+                            receiver.as_raw_handle(),
+                            &mut msg,
+                            &mut key,
+                            &mut data,
+                            SHUTDOWN_CHECK_MS,
+                        )
+                    };
+                    if ok == 0 {
+                        if io::Error::last_os_error().raw_os_error()
+                            == Some(windows_sys::Win32::Foundation::WAIT_TIMEOUT as i32)
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if key == Self::STOP {
+                        break;
+                    }
+                    let bit = match msg {
+                        JOB_OBJECT_MSG_JOB_MEMORY_LIMIT => Self::MEMORY,
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT => Self::PROCESSES,
+                        _ => continue,
+                    };
+                    if let Some(state) = flags.upgrade() {
+                        state.fetch_or(bit, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            })?;
+        Ok(Self { port, observed })
+    }
+
+    fn post(&self, key: usize, message: u32) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
+        let port = self.port.as_raw_handle();
+        // SAFETY: the port is live and the packet carries no pointer.
+        if unsafe { PostQueuedCompletionStatus(port, message, key, std::ptr::null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn received(&self, kind: LimitKind) -> bool {
+        let flag = match kind {
+            LimitKind::Memory => Self::MEMORY,
+            LimitKind::Processes => Self::PROCESSES,
+            LimitKind::Cpu => return false,
+        };
+        self.observed.load(std::sync::atomic::Ordering::Acquire) & flag != 0
+    }
+}
+
+#[cfg(feature = "limits")]
+impl Drop for LimitMessages {
+    fn drop(&mut self) {
+        // Wake the worker now. Its weak reference also covers a failed post.
+        let _ = self.post(Self::STOP, 0);
+    }
+}
 
 /// The fault-injection axis label of the extended-limit info class — the flags +
 /// memory/process caps written by `Job::new`, `update_limits` and `Drop`.
@@ -523,6 +638,19 @@ fn verify_affinity(mask: usize, applied: usize) -> io::Result<()> {
 }
 
 impl Job {
+    #[cfg(feature = "limits")]
+    pub(crate) fn collect_limit_messages(&mut self) -> io::Result<()> {
+        self.limit_messages = Some(LimitMessages::for_job(self.handle)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "limits")]
+    pub(crate) fn received_limit_message(&self, kind: LimitKind) -> bool {
+        self.limit_messages
+            .as_ref()
+            .is_some_and(|messages| messages.received(kind))
+    }
+
     pub(crate) fn place_on_processors(&mut self, processors: &[(u16, usize)]) -> io::Result<()> {
         let mut groups = std::collections::HashSet::new();
         for &(group, mask) in processors {
@@ -565,6 +693,8 @@ impl Job {
             suspend_lock: std::sync::Mutex::new(()),
             skip_drop_kill: super::SkipDropKill::new(),
             ctrl_break_leaders: std::sync::Mutex::new(Vec::new()),
+            #[cfg(feature = "limits")]
+            limit_messages: None,
         };
 
         // Kill every process in the job once the last handle closes — i.e. when
@@ -1303,11 +1433,8 @@ impl Job {
     ///   (or not) by its own error handling — after the fact indistinguishable from
     ///   any other allocation failure. The OS reports it only as a live
     ///   `JOB_OBJECT_MSG_JOB_MEMORY_LIMIT` message on an IO completion port
-    ///   associated with the job: a *push* notification that must be drained while
-    ///   the tree runs, i.e. a completion port plus a drain thread on every group
-    ///   for its whole life — new machinery on the containment object purely for
-    ///   reporting, and a lifecycle change to the very object whose teardown
-    ///   guarantee must not move. Deliberately not taken. (`PeakJobMemoryUsed` is
+    ///   associated with the job. Windows also forwards messages from nested jobs,
+    ///   so the optional collector reports them separately. (`PeakJobMemoryUsed` is
     ///   **not** a substitute: a high-water mark landing at or near the cap is an
     ///   inference about a boundary, not a record that the cap fired — exactly the
     ///   guess this report refuses to make. It is already exposed, as a
@@ -3372,6 +3499,47 @@ mod thread_walk_error_tests {
 #[cfg(all(test, feature = "limits"))]
 mod tests {
     use super::cpu_hard_cap_rate;
+
+    #[test]
+    fn limit_messages_track_memory_and_process_events_separately() {
+        use super::LimitKind;
+        let limits = super::ResourceLimits {
+            max_processes: Some(10),
+            ..Default::default()
+        };
+        let mut job = super::Job::new(&limits).unwrap();
+        assert!(job.limit_messages.is_none());
+        job.collect_limit_messages().unwrap();
+        let state = job.limit_messages.as_ref().unwrap();
+        assert!(!job.received_limit_message(LimitKind::Memory));
+        let post = |message, kind| {
+            state.post(0, message).unwrap();
+            let deadline =
+                std::time::Instant::now() + crate::ProcessGroupOptions::default().shutdown_timeout;
+            while !job.received_limit_message(kind) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missing {kind:?} message"
+                );
+                std::thread::yield_now();
+            }
+        };
+        post(super::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, LimitKind::Memory);
+        assert!(!job.received_limit_message(LimitKind::Processes));
+        post(
+            super::JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT,
+            LimitKind::Processes,
+        );
+        assert!(job.received_limit_message(LimitKind::Memory));
+        assert!(!job.received_limit_message(LimitKind::Cpu));
+        // The message could come from a nested job with a lower cap.
+        let mut capped = super::CappedAxes::default();
+        capped.record(&limits);
+        assert_eq!(
+            job.limit_evidence(capped).processes(),
+            super::LimitVerdict::Unknown
+        );
+    }
 
     #[test]
     fn processor_masks_survive_limit_updates() {

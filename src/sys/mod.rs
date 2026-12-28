@@ -359,9 +359,21 @@ impl Job {
     }
 
     #[cfg(windows)]
-    pub(crate) fn with_processors(mut self, processors: &[(u16, usize)]) -> io::Result<Self> {
-        self.0.place_on_processors(processors)?;
+    pub(crate) fn configure_windows_job(
+        mut self,
+        options: &crate::ProcessGroupOptions,
+    ) -> io::Result<Self> {
+        self.0.place_on_processors(&options.windows_processors)?;
+        #[cfg(feature = "limits")]
+        if options.windows_limit_messages {
+            self.0.collect_limit_messages()?;
+        }
         Ok(self)
+    }
+
+    #[cfg(all(windows, feature = "limits"))]
+    pub(crate) fn received_limit_message(&self, kind: crate::LimitKind) -> bool {
+        self.0.received_limit_message(kind)
     }
 
     /// Replace the live job's resource limits — a **full replacement**, so an axis

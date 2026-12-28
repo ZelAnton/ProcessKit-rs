@@ -16,6 +16,7 @@ to a dated version section.
 - Add `ProcessGroup::spawn_with_options` to run raw Tokio commands without a
   console window on Windows.
 - Set CPU affinity across Windows processor groups with `ProcessGroupOptions::windows_processors`.
+- Add opt-in notifications for Windows job memory and process limits.
 
 ### Changed
 

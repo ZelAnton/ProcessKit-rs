@@ -844,13 +844,18 @@ refuses the offending process without ever counting it as a member (the job
 accounting's "terminated because of a limit violation" tally is measurably
 unmoved by a real violation), the memory cap fails a *commit* rather than
 killing and is surfaced only as a live IO-completion-port notification, and the
-CPU hard cap throttles with no counter at all. Reading any of them would mean
-attaching a completion port and a drain thread to every group — new machinery on
-the containment object itself, purely for reporting — which this crate does not
-do. Inferring from `PeakJobMemoryUsed` or an exit code is refused as a guess, so
+CPU hard cap throttles with no counter at all. Peak memory use and exit codes
+cannot establish whether a limit fired, so
 a capped axis reports `Unknown` there. (On the process-group mechanism the
 answer is `Unknown` too, for a different reason: it has no accounting to read —
 and it refuses to carry a cap in the first place.)
+
+To track Windows notifications, set `windows_limit_messages(true)` on
+`ProcessGroupOptions`. One worker per enabled group records memory and
+process limit messages. For example,
+`group.received_windows_limit_message(LimitKind::Memory)` reports whether a
+memory notification arrived. Windows can delay or omit messages. It also
+forwards messages from nested jobs, so `limit_evidence()` stays unchanged.
 
 **Read it before the group goes away.** The evidence lives in the container, so
 call `limit_evidence()` while the group is still alive; dropping it (or the

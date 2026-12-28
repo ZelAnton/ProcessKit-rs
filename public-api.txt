@@ -1366,6 +1366,7 @@ pub fn processkit::ProcessGroup::mechanism(&self) -> processkit::Mechanism
 pub fn processkit::ProcessGroup::members(&self) -> processkit::Result<alloc::vec::Vec<u32>>
 pub fn processkit::ProcessGroup::members_info(&self) -> processkit::Result<alloc::vec::Vec<processkit::MemberInfo>>
 pub fn processkit::ProcessGroup::new() -> processkit::Result<Self>
+pub fn processkit::ProcessGroup::received_windows_limit_message(&self, processkit::LimitKind) -> bool
 pub fn processkit::ProcessGroup::resume(&self) -> processkit::Result<()>
 pub fn processkit::ProcessGroup::sample_stats(&self, core::time::Duration) -> processkit::StatsSampler<'_>
 pub async fn processkit::ProcessGroup::shutdown(self) -> processkit::Result<()>
@@ -1398,11 +1399,13 @@ impl core::panic::unwind_safe::UnwindSafe for processkit::ProcessGroup
 pub processkit::ProcessGroupOptions::escalate_to_kill: bool
 pub processkit::ProcessGroupOptions::limits: processkit::ResourceLimits
 pub processkit::ProcessGroupOptions::shutdown_timeout: core::time::Duration
+pub processkit::ProcessGroupOptions::windows_limit_messages: bool
 pub processkit::ProcessGroupOptions::windows_processors: alloc::vec::Vec<(u16, usize)>
 impl processkit::ProcessGroupOptions
 pub fn processkit::ProcessGroupOptions::cpu_quota(self, f64) -> Self
 pub fn processkit::ProcessGroupOptions::max_memory(self, u64) -> Self
 pub fn processkit::ProcessGroupOptions::max_processes(self, u32) -> Self
+pub fn processkit::ProcessGroupOptions::windows_limit_messages(self, bool) -> Self
 impl processkit::ProcessGroupOptions
 pub fn processkit::ProcessGroupOptions::escalate_to_kill(self, bool) -> Self
 pub fn processkit::ProcessGroupOptions::shutdown_timeout(self, core::time::Duration) -> Self
