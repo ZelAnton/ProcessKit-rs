@@ -680,7 +680,7 @@ async fn main() -> processkit::Result<()> {
 |---|---|---|---|---|
 | Memory cap | ✅ whole-tree | ✅ whole-tree (`memory.max`) | ❌ | ❌ |
 | Process-count cap | ✅ | ✅ (`pids.max`) | ❌ | ❌ |
-| CPU quota | 🟡 approximate (rate vs. total CPU) | ✅ (`cpu.max`) | ❌ | ❌ |
+| CPU quota | 🟡 approximate (% of total CPU capacity across all processor groups) | ✅ (`cpu.max`) | ❌ | ❌ |
 
 `cpu_quota` is a fraction of a **single** core (`2.0` = two cores). Limits
 need a real container; when a requested cap can't be enforced — no Job

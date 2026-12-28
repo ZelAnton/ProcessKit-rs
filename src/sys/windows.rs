@@ -65,6 +65,8 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 #[cfg(any(feature = "stats", feature = "process-control"))]
 use windows_sys::Win32::System::Threading::GetProcessTimes;
+#[cfg(feature = "limits")]
+use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, OpenThread, ResumeThread, SetProcessAffinityMask,
     THREAD_SUSPEND_RESUME,
@@ -537,17 +539,9 @@ impl Job {
         #[cfg(not(feature = "limits"))]
         extended_result?;
 
-        // CPU quota is a separate info class. The hard cap is expressed in 1/100 of
-        // a percent of *total* system CPU (1..=10000), so convert our per-core
-        // fraction using the host's processor count.
         #[cfg(feature = "limits")]
         if let Some(cores) = limits.cpu_quota {
-            let cpus = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-            let rate = cpu_hard_cap_rate(cores, cpus);
-            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
-            cpu.ControlFlags =
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-            cpu.Anonymous.CpuRate = rate;
+            let cpu = cpu_rate_control(cores)?;
             // `job` drops (closing the handle) on the error path.
             if let Err(source) = set_information_job_object(
                 job.handle,
@@ -582,6 +576,14 @@ impl Job {
     /// than leaving a stale one in place.
     #[cfg(feature = "limits")]
     pub(crate) fn update_limits(&self, limits: &ResourceLimits) -> io::Result<()> {
+        // Resolve the CPU rate before changing any limits. A zeroed control
+        // structure clears a previous cap when the new limits omit it.
+        let cpu = limits
+            .cpu_quota
+            .map(cpu_rate_control)
+            .transpose()?
+            .unwrap_or_default();
+
         // Rebuild the extended-limit struct from scratch, exactly as `new` does:
         // kill-on-close is always present, and only the requested (Some) caps set
         // their flags — a None axis is left with its flag clear, i.e. unbounded.
@@ -611,19 +613,6 @@ impl Job {
             });
         }
 
-        // CPU quota is a separate info class. Written unconditionally so a removed
-        // cap is actually cleared: `ControlFlags = 0` disables CPU rate control,
-        // while `Some(cores)` re-enables the hard cap at the converted rate — the
-        // same conversion `new` uses.
-        let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
-        if let Some(cores) = limits.cpu_quota {
-            let cpus = std::thread::available_parallelism().map_or(1.0, |n| n.get() as f64);
-            cpu.ControlFlags =
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-            cpu.Anonymous.CpuRate = cpu_hard_cap_rate(cores, cpus);
-        }
-        // A zeroed struct (ControlFlags = 0) is the documented way to disable rate
-        // control.
         if let Err(err) = set_information_job_object(
             self.handle,
             JobObjectCpuRateControlInformation,
@@ -2210,6 +2199,26 @@ fn filetime_nanos(ft: FILETIME) -> u64 {
     filetime_units(ft).saturating_mul(100)
 }
 
+/// Job rates use total CPU capacity. `available_parallelism` can report only
+/// one processor group, making the hard cap too high on multi-group hosts.
+#[cfg(feature = "limits")]
+fn cpu_rate_control(cores: f64) -> io::Result<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION> {
+    // SAFETY: ALL_PROCESSOR_GROUPS requests the system-wide active processor count.
+    let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
+    if cpus == 0 {
+        return Err(limit_application_error(
+            LimitKind::Cpu,
+            io::Error::last_os_error(),
+        ));
+    }
+    let mut cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        ..Default::default()
+    };
+    cpu.Anonymous.CpuRate = cpu_hard_cap_rate(cores, f64::from(cpus));
+    Ok(cpu)
+}
+
 /// Convert a per-core CPU quota into a Job Object hard-cap `CpuRate`: 1/100 of a
 /// percent of *total* system CPU, in `1..=10000`. `cores` is a fraction of one core
 /// (`0.5` = half a core); `cpus` is the host processor count. A quota meeting or
@@ -3227,6 +3236,57 @@ mod thread_walk_error_tests {
 #[cfg(all(test, feature = "limits"))]
 mod tests {
     use super::cpu_hard_cap_rate;
+
+    // Read back the rate from an empty job so scheduler load cannot affect the test.
+    #[test]
+    fn cpu_quota_counts_all_processor_groups_on_create_and_update() {
+        use windows_sys::Win32::System::Threading::{
+            GetActiveProcessorCount, GetActiveProcessorGroupCount,
+        };
+
+        // SAFETY: the group indices come from the system's active group count.
+        let processors: u32 = unsafe {
+            (0..GetActiveProcessorGroupCount())
+                .map(|group| GetActiveProcessorCount(group))
+                .sum()
+        };
+        assert!(processors > 0);
+
+        let mut limits = super::ResourceLimits {
+            cpu_quota: Some(1.0),
+            ..Default::default()
+        };
+        let job = super::Job::new(&limits).expect("create a CPU-capped job");
+        let rate = || {
+            let mut info = super::JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            // SAFETY: the job is live and the output buffer matches the information class.
+            let ok = unsafe {
+                super::QueryInformationJobObject(
+                    job.handle,
+                    super::JobObjectCpuRateControlInformation,
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(
+                info.ControlFlags,
+                super::JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | super::JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+            );
+            // SAFETY: hard-cap mode selects the CpuRate member of the union.
+            unsafe { info.Anonymous.CpuRate }
+        };
+        let initial = rate();
+        limits.cpu_quota = Some(0.5);
+        job.update_limits(&limits).expect("update the CPU quota");
+        let cpus = f64::from(processors);
+        assert_eq!(
+            (initial, rate()),
+            (cpu_hard_cap_rate(1.0, cpus), cpu_hard_cap_rate(0.5, cpus))
+        );
+    }
 
     #[test]
     fn cpu_rate_maps_per_core_fraction_to_total_system_percent() {
