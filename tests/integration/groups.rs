@@ -1290,3 +1290,15 @@ fn probe_console_window() {
     assert!(unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null());
     println!("no console attached");
 }
+
+#[cfg(windows)]
+#[test]
+fn reject_empty_masks_and_repeated_processor_groups() {
+    for masks in [vec![(0, 0)], vec![(0, 1), (0, 2)]] {
+        let options = processkit::ProcessGroupOptions::default().windows_processors(masks);
+        let err = ProcessGroup::with_options(options).unwrap_err();
+        assert!(
+            matches!(err.reason(), processkit::ErrorReason::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+}

@@ -34,7 +34,7 @@ use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JobObjectGroupInformationEx, SetInformationJobObject, TerminateJobObject,
 };
 #[cfg(feature = "limits")]
 use windows_sys::Win32::System::JobObjects::{
@@ -63,6 +63,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 #[cfg(feature = "stats")]
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 #[cfg(any(feature = "stats", feature = "process-control"))]
 use windows_sys::Win32::System::Threading::GetProcessTimes;
 #[cfg(feature = "limits")]
@@ -122,6 +123,8 @@ pub(crate) struct Job {
     /// few instructions wide and the orphan is inert (suspended), but it is not
     /// covered by the "kernel kills the tree even on abrupt parent death" headline.
     handle: HANDLE,
+    /// Windows clears these masks when we update the extended limits.
+    processor_masks: Vec<GROUP_AFFINITY>,
     /// Serializes ordinary and ConPTY create-suspended → assign → resume
     /// sequences against the `suspend`/`resume` member-thread walks. Without it,
     /// a walk landing between assign and launch's resume nests the new child's
@@ -450,12 +453,12 @@ impl Drop for InjectedProcessSnapshotError {
 /// [`CPU_RATE_AXIS`]) solely so a `cfg(test)` rule can address one of them;
 /// production ignores it.
 ///
-/// Funnelling all five call sites through here is also what makes "the second axis
+/// Funnelling all call sites through here is also what makes "the second axis
 /// fails after the first one really applied" a deterministic unit test rather than a
 /// hand-built host — see the `sys::fault_injection` module (test builds only, hence
 /// the bare reference — an intra-doc link to a `cfg(test)` item breaks the rustdoc
 /// build) for why the seam has this shape.
-fn set_information_job_object<T>(
+fn set_information_job_object<T: ?Sized>(
     handle: HANDLE,
     class: JOBOBJECTINFOCLASS,
     info: &T,
@@ -480,7 +483,7 @@ fn set_information_job_object<T>(
             handle,
             class,
             std::ptr::from_ref(info).cast(),
-            std::mem::size_of::<T>() as u32,
+            std::mem::size_of_val(info) as u32,
         )
     };
     if ok == 0 {
@@ -516,6 +519,36 @@ fn verify_affinity(mask: usize, applied: usize) -> io::Result<()> {
 }
 
 impl Job {
+    pub(crate) fn place_on_processors(&mut self, processors: &[(u16, usize)]) -> io::Result<()> {
+        let mut groups = std::collections::HashSet::new();
+        for &(group, mask) in processors {
+            if mask == 0 || !groups.insert(group) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "each processor group needs one nonzero mask",
+                ));
+            }
+            self.processor_masks.push(GROUP_AFFINITY {
+                Group: group,
+                Mask: mask,
+                Reserved: [0; 3],
+            });
+        }
+        self.apply_processor_masks()
+    }
+
+    fn apply_processor_masks(&self) -> io::Result<()> {
+        if self.processor_masks.is_empty() {
+            return Ok(());
+        }
+        set_information_job_object(
+            self.handle,
+            JobObjectGroupInformationEx,
+            self.processor_masks.as_slice(),
+            "processors",
+        )
+    }
+
     pub(crate) fn new(#[cfg(feature = "limits")] limits: &ResourceLimits) -> io::Result<Self> {
         // SAFETY: null name/attributes request an unnamed job with defaults.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -524,6 +557,7 @@ impl Job {
         }
         let job = Job {
             handle,
+            processor_masks: Vec::new(),
             suspend_lock: std::sync::Mutex::new(()),
             skip_drop_kill: super::SkipDropKill::new(),
             ctrl_break_leaders: std::sync::Mutex::new(Vec::new()),
@@ -638,6 +672,7 @@ impl Job {
             });
         }
 
+        self.apply_processor_masks()?;
         if let Err(err) = set_information_job_object(
             self.handle,
             JobObjectCpuRateControlInformation,
@@ -3266,6 +3301,41 @@ mod thread_walk_error_tests {
 #[cfg(all(test, feature = "limits"))]
 mod tests {
     use super::cpu_hard_cap_rate;
+
+    #[test]
+    fn processor_masks_survive_limit_updates() {
+        // SAFETY: the query returns the active group count directly.
+        let groups =
+            unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() };
+        assert!(groups > 0);
+        let requested: Vec<_> = (0..groups).map(|group| (group, 1)).collect();
+        let limits = super::ResourceLimits::default();
+        let mut job = super::Job::new(&limits).unwrap();
+        job.place_on_processors(&requested).unwrap();
+        let check_masks = || {
+            let mut actual = vec![super::GROUP_AFFINITY::default(); groups.into()];
+            let capacity = std::mem::size_of_val(actual.as_slice()) as u32;
+            let mut bytes = 0;
+            // SAFETY: the live job writes at most one record per active group.
+            let ok = unsafe {
+                super::QueryInformationJobObject(
+                    job.handle,
+                    super::JobObjectGroupInformationEx,
+                    actual.as_mut_ptr().cast(),
+                    capacity,
+                    &mut bytes,
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            assert_eq!(bytes, capacity);
+            let mut pairs: Vec<_> = actual.iter().map(|a| (a.Group, a.Mask)).collect();
+            pairs.sort_unstable();
+            assert_eq!(pairs, requested);
+        };
+        check_masks();
+        job.update_limits(&limits).unwrap();
+        check_masks();
+    }
 
     // Read back the rate from an empty job so scheduler load cannot affect the test.
     #[test]

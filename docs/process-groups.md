@@ -48,6 +48,11 @@ fn main() -> processkit::Result<()> {
 `ProcessGroup` on Linux hosts without cgroup delegation (see
 [Platform support](platform-support.md)).
 
+On Windows, `ProcessGroupOptions::windows_processors` accepts one
+`(group, mask)` pair per processor group. For example, `[(0, 3), (1, 1)]`
+selects processors 0 and 1 in group 0 and processor 0 in group 1. The masks
+apply to the whole job. An enclosing job can further restrict placement.
+
 You rarely create a group explicitly for one-shot runs: every
 `Command::run()`-style call makes a private group automatically. Reach for an
 explicit group when several children should share one fate, or when you need
@@ -737,7 +742,7 @@ reaper refuse any requested cap with `Unsupported` rather than silently dropping
 it, while lifting *all* caps there is a trivial success.
 
 **A failure is not a rollback.** The caps are written axis by axis — on Windows
-one Job Object call for the memory and process caps and a second for the CPU cap,
+one call for memory and process caps, one for any processor masks, one for CPU,
 on cgroup v2 `memory.max`, then `pids.max`, then `cpu.max` — and nothing about
 that is transactional. A call that fails part-way can leave the container carrying
 a *mix* of old and new caps, including an axis the request meant to lift that has

@@ -294,6 +294,8 @@ windows-sys = { version = "0.61", features = [
   # also CREATE_SUSPENDED / OpenThread / ResumeThread for race-free containment
   # (spawn suspended → assign to job → resume the primary thread).
   "Win32_System_Threading",
+  # GROUP_AFFINITY describes each processor group in a job.
+  "Win32_System_SystemInformation",
   # CreateJobObjectW's signature references SECURITY_ATTRIBUTES.
   "Win32_Security",
   # Win32_System_ProcessStatus (K32GetProcessMemoryInfo, peak working set) is

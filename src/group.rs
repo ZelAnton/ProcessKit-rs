@@ -50,6 +50,8 @@ pub struct ProcessGroupOptions {
     /// Whole-tree resource caps applied at creation. Default: no limits.
     #[cfg(feature = "limits")]
     pub limits: ResourceLimits,
+    /// Windows processor group masks. An empty list leaves placement unchanged.
+    pub windows_processors: Vec<(u16, usize)>,
 }
 
 impl Default for ProcessGroupOptions {
@@ -57,6 +59,7 @@ impl Default for ProcessGroupOptions {
         Self {
             shutdown_timeout: Duration::from_secs(2),
             escalate_to_kill: true,
+            windows_processors: Vec::new(),
             #[cfg(feature = "limits")]
             limits: ResourceLimits::default(),
         }
@@ -64,6 +67,18 @@ impl Default for ProcessGroupOptions {
 }
 
 impl ProcessGroupOptions {
+    /// Set CPU affinity for the Windows job using `(group, mask)` pairs.
+    /// On Windows, [`ProcessGroup::with_options`] rejects zero masks and
+    /// duplicate group numbers. Other platforms ignore this option.
+    #[must_use]
+    pub fn windows_processors(
+        mut self,
+        processors: impl IntoIterator<Item = (u16, usize)>,
+    ) -> Self {
+        self.windows_processors = processors.into_iter().collect();
+        self
+    }
+
     /// How long to wait after `SIGTERM` before escalating to `SIGKILL` (Unix;
     /// default 2 seconds). See [`shutdown`](ProcessGroup::shutdown).
     #[must_use]
@@ -163,7 +178,7 @@ impl ProcessGroup {
     ///
     /// # Errors
     ///
-    /// [`crate::ErrorReason::Io`] if the OS rejects creating the group's containment primitive.
+    /// [`crate::ErrorReason::Io`] if group creation or Windows processor placement fails.
     #[cfg_attr(
         feature = "limits",
         doc = "",
@@ -211,6 +226,10 @@ impl ProcessGroup {
         };
         #[cfg(not(feature = "limits"))]
         let job = Job::new().map_err(Error::io)?;
+        #[cfg(windows)]
+        let job = job
+            .with_processors(&options.windows_processors)
+            .map_err(Error::io)?;
         // Record the axes this group starts out capped on, for the post-run
         // `limit_evidence` report. Only reached once creation SUCCEEDED, so a
         // rejected cap (`ErrorReason::ResourceLimit`) never leaves a phantom axis
@@ -1307,8 +1326,8 @@ impl ProcessGroup {
     /// A failed call leaves the group's *reflected* options describing the previous
     /// set — but that is this handle's bookkeeping, not a statement about the OS
     /// container. Neither backend applies the set atomically: Windows writes the
-    /// memory and process caps in one `SetInformationJobObject` call and the CPU cap
-    /// in a second, and the cgroup v2 backend writes `memory.max`, `pids.max` and
+    /// memory and process caps, restores any processor masks, then writes the CPU
+    /// cap. The cgroup v2 backend writes `memory.max`, `pids.max` and
     /// `cpu.max` in turn. A call that fails part-way can therefore leave the
     /// container carrying a **mix** of old and new caps — including an axis this
     /// request meant to *lift*, already lifted. Nothing is undone, and the error does

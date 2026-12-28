@@ -358,6 +358,12 @@ impl Job {
         imp::Job::new().map(Job)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn with_processors(mut self, processors: &[(u16, usize)]) -> io::Result<Self> {
+        self.0.place_on_processors(processors)?;
+        Ok(self)
+    }
+
     /// Replace the live job's resource limits — a **full replacement**, so an axis
     /// left `None` becomes unbounded again. Fails like [`new`](Self::new)'s limit
     /// application: `ErrorKind::Unsupported` when the mechanism has no whole-tree

@@ -1398,6 +1398,7 @@ impl core::panic::unwind_safe::UnwindSafe for processkit::ProcessGroup
 pub processkit::ProcessGroupOptions::escalate_to_kill: bool
 pub processkit::ProcessGroupOptions::limits: processkit::ResourceLimits
 pub processkit::ProcessGroupOptions::shutdown_timeout: core::time::Duration
+pub processkit::ProcessGroupOptions::windows_processors: alloc::vec::Vec<(u16, usize)>
 impl processkit::ProcessGroupOptions
 pub fn processkit::ProcessGroupOptions::cpu_quota(self, f64) -> Self
 pub fn processkit::ProcessGroupOptions::max_memory(self, u64) -> Self
@@ -1405,6 +1406,7 @@ pub fn processkit::ProcessGroupOptions::max_processes(self, u32) -> Self
 impl processkit::ProcessGroupOptions
 pub fn processkit::ProcessGroupOptions::escalate_to_kill(self, bool) -> Self
 pub fn processkit::ProcessGroupOptions::shutdown_timeout(self, core::time::Duration) -> Self
+pub fn processkit::ProcessGroupOptions::windows_processors(self, impl core::iter::traits::collect::IntoIterator<Item = (u16, usize)>) -> Self
 impl core::clone::Clone for processkit::ProcessGroupOptions
 pub fn processkit::ProcessGroupOptions::clone(&self) -> processkit::ProcessGroupOptions
 impl core::default::Default for processkit::ProcessGroupOptions
